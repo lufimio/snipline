@@ -156,6 +156,130 @@ class UiTest : public QObject {
         return nullptr;
     }
 private slots:
+    void idleWarmupBuildsHiddenUiWithoutCapturingPixels()
+    {
+        QTemporaryDir directory;
+        FakePixels pixels;
+        FakeWindows windows;
+        FakeBarrier barrier;
+        Controller controller(directory.path(), "png", {}, nullptr, &pixels, &windows, &barrier);
+        Config config;
+        config.notifications = false;
+        controller.configure(config);
+        QVERIFY(QMetaObject::invokeMethod(&controller, "warmOverlays"));
+        QCOMPARE(pixels.liveStarts, 1);
+        QCOMPARE(pixels.frozenStarts, 0);
+        QCOMPARE(pixels.acquisitions, 0);
+        QQuickView *warmed = nullptr;
+        for (auto *window : QGuiApplication::topLevelWindows()) {
+            QVERIFY(!window->isVisible());
+            if (auto *view = qobject_cast<QQuickView *>(window)) warmed = view;
+        }
+        QVERIFY(warmed);
+        QVERIFY(!warmed->rootObject()->property("sessionActive").toBool());
+        QVERIFY(!warmed->rootObject()->findChild<QObject *>("frozenBackground"));
+        auto *provider = static_cast<FrameProvider *>(warmed->engine()->imageProvider("frames"));
+        QVERIFY(provider->frames.isEmpty());
+        QVERIFY(provider->window.isNull());
+        QVERIFY(controller.CaptureWithMode("monitor", false).isEmpty());
+        QCOMPARE(selectorView(), warmed);
+        QCOMPARE(pixels.frozenStarts, 1); // Warmup does not replace fresh frozen capture.
+        QVERIFY(warmed->rootObject()->property("sessionActive").toBool());
+        controller.cancel();
+        QVERIFY(QDir(directory.path()).entryList(QDir::Files).isEmpty());
+    }
+
+    void cancelledOrFailedWarmupDoesNotStartASelection()
+    {
+        class DelayedPixels : public FakePixels {
+        public:
+            void startLive() override { ++liveStarts; }
+        };
+        QTemporaryDir directory;
+        DelayedPixels pixels;
+        FakeWindows windows;
+        FakeBarrier barrier;
+        Controller controller(directory.path(), "png", {}, nullptr, &pixels, &windows, &barrier);
+        QVERIFY(QMetaObject::invokeMethod(&controller, "warmOverlays"));
+        emit pixels.failed("Metadata warmup failed");
+        QVERIFY(controller.error().isEmpty());
+        QVERIFY(!controller.busy());
+        QVERIFY(!selectorView());
+        QVERIFY(QMetaObject::invokeMethod(&controller, "warmOverlays"));
+        controller.cancel();
+        emit pixels.ready({{pixels.output, {}}}); // Late metadata cannot reopen the UI.
+        QVERIFY(!selectorView());
+        QVERIFY(!controller.busy());
+        QCOMPARE(pixels.acquisitions, 0);
+    }
+
+    void repeatedCaptureReusesQmlButNotCapturedPixels()
+    {
+        QTemporaryDir directory;
+        FakePixels pixels;
+        FakeWindows windows;
+        FakeBarrier barrier;
+        Controller controller(directory.path(), "png", {}, nullptr, &pixels, &windows, &barrier);
+        Config config;
+        config.notifications = false;
+        config.clipboard = false;
+        config.target = "monitor";
+        config.live = false;
+        controller.configure(config);
+        QVERIFY(controller.CaptureConfigured({}, -1).isEmpty());
+        QCOMPARE(controller.mode(), QString("monitor"));
+        QVERIFY(!controller.live());
+        auto *first = selectorView();
+        QVERIFY(first);
+        auto *root = first->rootObject();
+        root->setProperty("optionsExpanded", true);
+        auto *engine = first->engine();
+        auto *provider = static_cast<FrameProvider *>(engine->imageProvider("frames"));
+        QVERIFY(provider && !provider->frames.first().image.isNull());
+        controller.cancel();
+        QVERIFY(provider->frames.isEmpty());
+        QVERIFY(provider->window.isNull());
+        QVERIFY(!first->isVisible());
+        QVERIFY(!root->property("sessionActive").toBool());
+        QTRY_VERIFY(!root->findChild<QObject *>("frozenBackground"));
+        QVERIFY(first->isPersistentGraphics());
+        QVERIFY(!first->isPersistentSceneGraph());
+        QVERIFY(controller.CaptureConfigured("monitor", 1).isEmpty());
+        QVERIFY(controller.live());
+        auto *second = selectorView();
+        QCOMPARE(second, first);
+        QCOMPARE(second->rootObject(), root);
+        QVERIFY(!root->property("optionsExpanded").toBool());
+        QCOMPARE(second->engine(), engine);
+        QVERIFY(provider->frames.first().image.isNull());
+        controller.confirmWithAction("save");
+        QTRY_COMPARE(barrier.starts, 1);
+        barrier.acknowledge();
+        pixels.finish(Qt::blue);
+        const QImage saved(controller.lastCapture());
+        QVERIFY(!saved.isNull());
+        QCOMPARE(saved.pixelColor(0, 0), QColor(Qt::blue));
+        QVERIFY(provider->frames.isEmpty());
+        QVERIFY(second->isPersistentSceneGraph()); // Only UI was rendered in live mode.
+        QVERIFY(!controller.CaptureConfigured({}, 2).isEmpty());
+        QVERIFY(controller.CaptureConfigured({}, -1).isEmpty());
+        auto *frozenAgain = selectorView();
+        QCOMPARE(frozenAgain, first);
+        QTest::qWait(50);
+        QCOMPARE(frozenAgain->grabWindow().pixelColor(5, 5), QColor(Qt::red));
+        controller.setLive(true);
+        QVERIFY(controller.live());
+        controller.cancel();
+        QVERIFY(!frozenAgain->isPersistentSceneGraph());
+        // A new output layout must not reuse stale per-output contexts.
+        pixels.output.logical.translate(20, 0);
+        QVERIFY(controller.CaptureConfigured("monitor", 1).isEmpty());
+        auto *third = selectorView();
+        QVERIFY(third && third != first);
+        QCOMPARE(qmlContext(third->rootObject())->contextProperty("outputRect").toRectF(),
+                 pixels.output.logical);
+        controller.cancel();
+    }
     void selectionCursorMatchesHandlesAndEdges()
     {
         QTemporaryDir directory;
@@ -326,6 +450,14 @@ private slots:
             QCOMPARE(saved.pixelColor(80, 0), QColor(live ? Qt::yellow : Qt::blue));
             QCOMPARE(saved.pixelColor(239, 199), QColor(live ? Qt::yellow : Qt::blue));
             for (auto *window : QGuiApplication::topLevelWindows()) QVERIFY(!window->isVisible());
+            QVERIFY(controller.CaptureWithMode("region", true).isEmpty());
+            QVERIFY(left->isVisible() && right->isVisible());
+            QCOMPARE(qmlContext(left->rootObject())->contextProperty("outputRect").toRectF(),
+                     pixels.outputs[0].logical);
+            QCOMPARE(qmlContext(right->rootObject())->contextProperty("outputRect").toRectF(),
+                     pixels.outputs[1].logical);
+            QVERIFY(selection->rect().isEmpty());
+            controller.cancel();
           }
         }
     }

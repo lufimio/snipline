@@ -142,6 +142,18 @@ Public-host acceptance is currently an unresolved dependency, not a passing test
 
 ## 7. Background service, recent files and packaging
 
+- [ ] Compare the first and repeated region invocations with a running daemon,
+      in live and frozen modes. Repeated opening should reuse compiled QML;
+      frozen mode still needs fresh background capture. If slow, collect the
+      opt-in startup timings documented in the README from **both** terminals.
+- [ ] Start the daemon and leave it idle: hidden-UI warmup must not flash a
+      selector, acquire pixels, steal focus or save a screenshot. On Hyprland,
+      timings should show direct IPC queries if its control socket is available.
+- [ ] After canceling/reopening repeatedly, confirm frozen images are fresh,
+      mixed-monitor overlays remain correct and captured image buffers are not
+      retained while idle. Closed popups/expanded options must not reappear.
+      Switching tool/target/timing must still work. After a layout change, ensure
+      rebuilt overlays use the new positions/scales rather than the cached ones.
 - [ ] With no resident, invoke capture. Invoke a second command while resident:
       it must use the same instance, not create another selector/service.
 - [ ] Test `snipline daemon --tray` with your tray host. Try capture, recording

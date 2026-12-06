@@ -198,6 +198,18 @@ Further invocations forward commands to it. Restart it to change startup options
 configuration or tray mode. Closing/hiding recording controls does not pause
 recording; visible controls may appear in the recorded content.
 
+Repeated selections reuse hidden per-output windows and QML trees when the
+layout is unchanged. Session state and captured images are cleared on close.
+UI-only live scene graphs stay warm; sessions that displayed frozen images
+release scene-graph resources rather than retaining screenshot textures.
+The resident also prebuilds hidden UI after an initial metadata-only output
+query. This does not show a selector, capture pixels or poll the desktop.
+On Hyprland, output discovery uses the local IPC socket when available, with
+`hyprctl` as a compatibility fallback; capture still revalidates the layout.
+The first opening before warmup finishes can still cost more, and frozen selection must acquire new
+background frames before showing its UI. Use `--live` when immediate selection
+over the desktop is preferred.
+
 ### Default shortcuts
 
 | Action | Shortcut |
@@ -333,6 +345,38 @@ See the [compatibility notes](docs/compatibility.md) and
 [manual acceptance checklist](docs/manual-testing.md).
 
 ## Development and testing
+
+### Optional startup timing logs
+
+Timing diagnostics are compiled out of normal builds. To include them:
+
+```sh
+cmake -S . -B build -DSNIPLINE_ENABLE_TIMING_LOGS=ON
+cmake --build build --parallel
+```
+
+They remain quiet unless `SNIPLINE_TRACE_STARTUP=1` is set at runtime. Restart
+the resident with the newly built binary and that environment variable, then
+invoke a capture from another terminal with the same variable:
+
+```sh
+./build/snipline quit
+SNIPLINE_TRACE_STARTUP=1 ./build/snipline daemon
+```
+
+```sh
+SNIPLINE_TRACE_STARTUP=1 ./build/snipline capture region --live
+```
+
+The client reports its forwarding time. The daemon reports native-helper
+start/finish times, output preparation, QML setup/construction, window exposure,
+scene-graph initialization and first-frame submission. Render milestones are
+timestamped on the render thread, not when a queued GUI-thread log is processed.
+These are diagnostic timings, not proof of when a compositor displays a frame.
+Frozen selection must acquire its backgrounds first and can take longer than
+live selection. Logs contain timings/output names, not screenshot contents.
+
+Disable the instrumentation again with `-DSNIPLINE_ENABLE_TIMING_LOGS=OFF`.
 
 To build and run automated tests separately from the release build:
 

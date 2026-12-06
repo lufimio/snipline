@@ -2,6 +2,8 @@
 #include "core/editorcommand.h"
 #include "core/exporter.h"
 #include "notification.h"
+#include "startuptiming.h"
+#include <QEvent>
 
 #include <LayerShellQt/Window>
 #include <QClipboard>
@@ -36,6 +38,52 @@
 
 namespace snip {
 namespace {
+
+#if SNIPLINE_ENABLE_TIMING_LOGS
+// Observe the real render-thread signals instead of timing their later delivery
+// to the GUI thread. This distinguishes QML construction, compositor exposure
+// and graphics initialization without changing the capture synchronization.
+class OverlayStartupTrace final : public QObject {
+public:
+  OverlayStartupTrace(QQuickWindow &window, const QElapsedTimer &timer, QString outputName)
+      : QObject(&window), m_timer(timer), m_outputName(std::move(outputName)) {
+    setObjectName("sniplineStartupTrace");
+    window.installEventFilter(this);
+    const auto once = Qt::ConnectionType(Qt::DirectConnection | Qt::SingleShotConnection);
+    const auto name = m_outputName;
+    connect(
+        &window, &QQuickWindow::sceneGraphInitialized, this,
+        [timer, name] { log(timer, name, "scene graph initialized"); }, once);
+    connect(
+        &window, &QQuickWindow::afterSynchronizing, this,
+        [timer, name] { log(timer, name, "first scene synchronized"); }, once);
+    connect(
+        &window, &QQuickWindow::frameSwapped, this,
+        [timer, name] { log(timer, name, "first frame submitted"); }, once);
+  }
+
+protected:
+  bool eventFilter(QObject *watched, QEvent *event) override {
+    if (!m_exposed && event->type() == QEvent::Expose) {
+      const auto *window = qobject_cast<QWindow *>(watched);
+      if (window && window->isExposed()) {
+        m_exposed = true;
+        log(m_timer, m_outputName, "first exposed");
+      }
+    }
+    return QObject::eventFilter(watched, event);
+  }
+
+private:
+  static void log(const QElapsedTimer &timer, const QString &outputName, const char *stage) {
+    qInfo() << "Snipline selector:" << outputName << stage << "after" << timer.elapsed() << "ms";
+  }
+
+  const QElapsedTimer m_timer;
+  const QString m_outputName;
+  bool m_exposed = false;
+};
+#endif
 
 bool shouldNotifySaved(const QString &action) {
   // These actions report their own outcome or immediately hand off the file.
@@ -325,6 +373,13 @@ Controller::Controller(QString directory, QByteArray format, QString themePath, 
   connect(m_picker, &WindowPicker::failed, this,
           [this](const QString &message) { finishWindowPick({}, message); });
   connect(m_capture, &CaptureBackend::ready, this, [this](QVector<Frame> frames) {
+    if (m_warmingOverlays) {
+      m_warmingOverlays = false;
+      if (m_phase == Phase::Idle && m_views.empty()) {
+        warmOverlayFrames(std::move(frames));
+      }
+      return;
+    }
     if (m_phase == Phase::RefreshingFrozen) {
       refreshFrozenFrames(std::move(frames));
       return;
@@ -349,7 +404,16 @@ Controller::Controller(QString directory, QByteArray format, QString themePath, 
       }
     }
   });
-  connect(m_capture, &CaptureBackend::failed, this, &Controller::fail);
+  connect(m_capture, &CaptureBackend::failed, this, [this](const QString &message) {
+    if (m_warmingOverlays) {
+      m_warmingOverlays = false;
+      if (startupTimingEnabled()) {
+        qInfo() << "Snipline selector: metadata warmup unavailable:" << message;
+      }
+      return; // Idle metadata warmup must not show a capture-failure notification.
+    }
+    fail(message);
+  });
   connect(m_capture, &CaptureBackend::layoutVerified, this, [this] {
     if (m_phase == Phase::RecordVerifying) {
       m_phase = Phase::Recording;
@@ -402,6 +466,7 @@ Controller::Controller(QString directory, QByteArray format, QString themePath, 
             }
           });
   auto layoutChanged = [this] {
+    discardCachedOverlays();
     if (m_busy || !m_views.empty()) {
       fail(QStringLiteral("Output layout changed. Cancel and start a new selection."));
     }
@@ -422,6 +487,17 @@ Controller::Controller(QString directory, QByteArray format, QString themePath, 
   if (m_capture->requiresWayland() && QGuiApplication::platformName() == "wayland") {
     watchSessionLock();
   }
+  // Prepare QML while the resident is idle, then build hidden inactive views
+  // from output metadata. Neither step shows surfaces or acquires pixels.
+  QTimer::singleShot(0, this, [this] {
+    if (qobject_cast<QGuiApplication *>(QCoreApplication::instance()) &&
+        QFile::exists(":/qml/Overlay.qml")) {
+      prepareOverlayEngine();
+      if (m_capture->requiresWayland() && QGuiApplication::platformName() == "wayland") {
+        warmOverlays();
+      }
+    }
+  });
 }
 
 Controller::~Controller() {
@@ -443,11 +519,23 @@ Controller::~Controller() {
   m_windows->stop();
   m_barrier->cancel();
   m_views.clear();
+  m_cachedViews.clear();
+  for (const auto &view : m_retiredViews) {
+    delete view.data();
+  }
   m_engine.reset();
 }
 
 QString Controller::Capture(const QString &mode) {
   return CaptureWithMode(mode, false);
+}
+
+QString Controller::CaptureConfigured(const QString &mode, int live) {
+  if (live < -1 || live > 1) {
+    return "Capture timing must be -1 (config default), 0 (frozen) or 1 (live).";
+  }
+  return CaptureWithMode(mode.isEmpty() ? m_config.target : mode,
+                         live == -1 ? m_config.live : bool(live));
 }
 
 QString Controller::CaptureWithMode(const QString &mode, bool live) {
@@ -461,9 +549,13 @@ QString Controller::CaptureWithMode(const QString &mode, bool live) {
     return QStringLiteral("A selection is already active.");
   }
   closeRecognition();
+  m_warmingOverlays = false;
   if (m_capture->requiresWayland() && QGuiApplication::platformName() != "wayland") {
     return QStringLiteral("Capture requires the Qt Wayland platform. Set "
                           "QT_QPA_PLATFORM=wayland.");
+  }
+  if (startupTimingEnabled()) {
+    m_selectionTimer.start();
   }
   m_mode = mode;
   clearWindowHover();
@@ -485,68 +577,175 @@ QString Controller::CaptureWithMode(const QString &mode, bool live) {
   return {};
 }
 
-void Controller::showFrames(QVector<Frame> frames) {
+void Controller::prepareOverlayEngine() {
+  if (m_engine) {
+    return;
+  }
   m_engine = std::make_unique<QQmlEngine>();
-  m_provider = new FrameProvider;
-  m_provider->frames = std::move(frames);
-  m_engine->addImageProvider("frames", m_provider);
+  m_engine->addImageProvider("frames", new FrameProvider);
   auto *shared = m_engine->rootContext();
   shared->setContextProperty("controller", this);
   shared->setContextProperty("selection", &m_selection);
   shared->setContextProperty("theme", m_theme.tokens());
+  const QQmlComponent warmup(m_engine.get(), QUrl("qrc:/qml/Overlay.qml"));
+}
+
+void Controller::warmOverlays() {
+  if (m_phase != Phase::Idle || m_busy || m_recording || !m_views.empty() ||
+      !m_cachedViews.empty() || m_warmingOverlays) {
+    return;
+  }
+  m_warmingOverlays = true;
+  m_capture->startLive(); // Output metadata only: never acquire warmup pixels.
+}
+
+void Controller::warmOverlayFrames(QVector<Frame> frames) {
+  prepareOverlayEngine();
+  QVector<Output> outputs;
+  for (const auto &frame : frames) {
+    if (!frame.image.isNull()) {
+      return;
+    }
+    outputs.append(frame.output);
+  }
+  for (int index = 0; index < outputs.size(); ++index) {
+    QString error;
+    auto view = createOverlayView(outputs[index], index, false, &error);
+    if (!view) {
+      if (startupTimingEnabled()) {
+        qInfo() << "Snipline selector: hidden UI warmup unavailable:" << error;
+      }
+      discardCachedOverlays();
+      return; // A real capture will validate/report the current output layout.
+    }
+    m_cachedViews.push_back(std::move(view));
+  }
+  m_cachedOutputs = outputs;
+  if (startupTimingEnabled()) {
+    qInfo() << "Snipline selector: hidden overlays prebuilt without capturing pixels";
+  }
+}
+
+std::unique_ptr<QQuickView> Controller::createOverlayView(const Output &output, int index,
+                                                          bool trace, QString *error) {
+  QScreen *screen = nullptr;
+  for (auto *candidate : QGuiApplication::screens()) {
+    if (candidate->name() == output.name) {
+      screen = candidate;
+    }
+  }
+  if (!screen) {
+    *error = "Cannot match compositor output to a Qt screen.";
+    return {};
+  }
+  auto view = std::make_unique<QQuickView>(m_engine.get(), nullptr);
+  view->setScreen(screen);
+  view->setResizeMode(QQuickView::SizeRootObjectToView);
+  view->resize(output.logical.size().toSize());
+  if (QGuiApplication::platformName() != "wayland") {
+    view->setPosition(output.logical.topLeft().toPoint());
+  }
+  view->setColor(Qt::transparent);
+  view->setPersistentGraphics(true);
+  view->setPersistentSceneGraph(true);
+  if (QGuiApplication::platformName() == "wayland") {
+    auto *layer = LayerShellQt::Window::get(view.get());
+    layer->setScreen(screen);
+    layer->setScope("snipline-selection");
+    layer->setLayer(LayerShellQt::Window::LayerOverlay);
+    layer->setAnchors(LayerShellQt::Window::Anchors(LayerShellQt::Window::AnchorTop) |
+                      LayerShellQt::Window::AnchorBottom | LayerShellQt::Window::AnchorLeft |
+                      LayerShellQt::Window::AnchorRight);
+    layer->setExclusiveZone(-1);
+    layer->setKeyboardInteractivity(LayerShellQt::Window::KeyboardInteractivityExclusive);
+  }
+  // Each output needs its own context even though the engine is shared.
+  auto *context = new QQmlContext(m_engine->rootContext(), view.get());
+  context->setContextProperty("outputIndex", index);
+  context->setContextProperty("outputRect", output.logical);
+  if (trace) {
+    qInfo() << "Snipline selector:" << output.name << "surface/context setup after"
+            << m_selectionTimer.elapsed() << "ms";
+  }
+  const QUrl source("qrc:/qml/Overlay.qml");
+  auto *component = new QQmlComponent(m_engine.get(), source, view.get());
+  if (trace) {
+    qInfo() << "Snipline selector:" << output.name << "QML component ready after"
+            << m_selectionTimer.elapsed() << "ms";
+  }
+  // Inactive initial properties prevent frozen-image loads and shortcuts when
+  // prebuilding a hidden overlay. A real session activates it explicitly.
+  auto *root = component->createWithInitialProperties({{"sessionActive", false}}, context);
+  if (trace) {
+    qInfo() << "Snipline selector:" << output.name << "QML tree created after"
+            << m_selectionTimer.elapsed() << "ms";
+  }
+  view->setContent(source, component, root);
+  if (!root || view->status() == QQuickView::Error) {
+    *error = "Could not load the selection UI.";
+    return {};
+  }
+  return view;
+}
+
+void Controller::discardCachedOverlays() {
+  // QML callbacks may still be on the stack. Retire obsolete layouts safely.
+  for (qsizetype i = m_retiredViews.size(); i > 0; --i) {
+    if (!m_retiredViews[i - 1]) {
+      m_retiredViews.removeAt(i - 1);
+    }
+  }
+  for (auto &view : m_cachedViews) {
+    auto *retired = view.release();
+    m_retiredViews.append(retired);
+    retired->deleteLater();
+  }
+  m_cachedViews.clear();
+  m_cachedOutputs.clear();
+}
+
+void Controller::showFrames(QVector<Frame> frames) {
+  if (startupTimingEnabled()) {
+    qInfo() << "Snipline selector: output layout/frames ready after" << m_selectionTimer.elapsed()
+            << "ms";
+  }
+  prepareOverlayEngine();
+  if (startupTimingEnabled()) {
+    qInfo() << "Snipline selector: QML engine/cache ready after" << m_selectionTimer.elapsed()
+            << "ms";
+  }
+  m_provider = static_cast<FrameProvider *>(m_engine->imageProvider("frames"));
+  m_provider->frames = std::move(frames);
   QVector<Output> outputs;
   for (const auto &frame : m_provider->frames) {
     outputs.push_back(frame.output);
   }
   m_selection.setBounds(desktopBounds(outputs));
-  for (int index = 0; index < outputs.size(); ++index) {
-    const auto &output = outputs.at(index);
-    QScreen *screen = nullptr;
-    for (auto *candidate : QGuiApplication::screens()) {
-      if (candidate->name() == output.name) {
-        screen = candidate;
+  const bool reuseOverlays =
+      m_cachedOutputs == outputs && m_cachedViews.size() == size_t(outputs.size());
+  if (reuseOverlays) {
+    m_views.swap(m_cachedViews);
+    m_cachedOutputs.clear();
+    if (startupTimingEnabled()) {
+      qInfo() << "Snipline selector: cached overlays reused after" << m_selectionTimer.elapsed()
+              << "ms";
+    }
+  } else {
+    discardCachedOverlays();
+    for (int index = 0; index < outputs.size(); ++index) {
+      QString error;
+      auto view = createOverlayView(outputs[index], index, startupTimingEnabled(), &error);
+      if (!view) {
+        release();
+        fail(error);
+        return;
       }
+      m_views.push_back(std::move(view));
     }
-    if (!screen) {
-      release();
-      fail(QStringLiteral("Cannot match compositor output to a Qt screen."));
-      return;
-    }
-    auto view = std::make_unique<QQuickView>(m_engine.get(), nullptr);
-    view->setScreen(screen);
-    view->setResizeMode(QQuickView::SizeRootObjectToView);
-    view->resize(output.logical.size().toSize());
-    if (QGuiApplication::platformName() != "wayland") {
-      view->setPosition(output.logical.topLeft().toPoint());
-    }
-    view->setColor(Qt::transparent);
-    if (QGuiApplication::platformName() == "wayland") {
-      auto *layer = LayerShellQt::Window::get(view.get());
-      layer->setScreen(screen);
-      layer->setScope("snipline-selection");
-      layer->setLayer(LayerShellQt::Window::LayerOverlay);
-      layer->setAnchors(LayerShellQt::Window::Anchors(LayerShellQt::Window::AnchorTop) |
-                        LayerShellQt::Window::AnchorBottom | LayerShellQt::Window::AnchorLeft |
-                        LayerShellQt::Window::AnchorRight);
-      layer->setExclusiveZone(-1);
-      layer->setKeyboardInteractivity(LayerShellQt::Window::KeyboardInteractivityExclusive);
-    }
-    // QQuickView::rootContext() is shared when views use the same engine.
-    // Output-local properties must live in a child context, otherwise every
-    // overlay ends up using the last output's geometry and frozen image.
-    auto *context = new QQmlContext(shared, view.get());
-    context->setContextProperty("outputIndex", index);
-    context->setContextProperty("outputRect", output.logical);
-    const QUrl source("qrc:/qml/Overlay.qml");
-    auto *component = new QQmlComponent(m_engine.get(), source, view.get());
-    auto *root = component->create(context);
-    view->setContent(source, component, root);
-    if (view->status() == QQuickView::Error) {
-      release();
-      fail(QStringLiteral("Could not load the selection UI."));
-      return;
-    }
-    m_views.push_back(std::move(view));
+  }
+  for (const auto &view : m_views) {
+    view->setPersistentSceneGraph(true);
+    QMetaObject::invokeMethod(view->rootObject(), "beginSession");
   }
   m_busy = false;
   m_phase = Phase::Selecting;
@@ -554,7 +753,17 @@ void Controller::showFrames(QVector<Frame> frames) {
     selectMonitor(0);
   }
   for (const auto &view : m_views) {
+#if SNIPLINE_ENABLE_TIMING_LOGS
+    delete view->findChild<QObject *>("sniplineStartupTrace", Qt::FindDirectChildrenOnly);
+    if (startupTimingEnabled()) {
+      new OverlayStartupTrace(*view, m_selectionTimer, view->screen()->name());
+    }
+#endif
     view->show();
+    if (startupTimingEnabled()) {
+      qInfo() << "Snipline selector:" << view->screen()->name() << "show requested after"
+              << m_selectionTimer.elapsed() << "ms";
+    }
   }
   if (m_mode == "window") {
     m_windows->start();
@@ -1651,6 +1860,7 @@ void Controller::hideRecordingControls() {
 }
 
 void Controller::release() {
+  m_warmingOverlays = false;
   m_postUploadDestination.clear();
   m_recognitionAction.clear();
   m_captureDisposition = "capture";
@@ -1680,13 +1890,25 @@ void Controller::release() {
   m_phase = Phase::Idle;
   m_windowId.clear();
   hideOverlays();
-  // QML may be on the stack; defer destruction until its event returns.
-  for (auto &view : m_views) {
-    view.release()->deleteLater();
+  if (!m_views.empty()) {
+    discardCachedOverlays();
+    m_cachedOutputs = expectedLayout();
+    for (const auto &view : m_views) {
+      const bool hadFrozenImage = view->rootObject()->property("sessionHadFrozenImage").toBool();
+      QMetaObject::invokeMethod(view->rootObject(), "endSession");
+      if (hadFrozenImage) {
+        // A frozen image may have reached the render thread even if the user
+        // switched back to live before closing. Do not retain those textures.
+        view->setPersistentSceneGraph(false);
+        view->releaseResources();
+      }
+    }
+    m_cachedViews.swap(m_views);
   }
-  m_views.clear();
-  if (m_engine) {
-    m_engine.release()->deleteLater();
+  // Keep compiled QML warm, but never retain captured pixels while idle.
+  if (m_provider) {
+    m_provider->frames.clear();
+    m_provider->window = {};
   }
   m_provider = nullptr;
   m_selection.clear();

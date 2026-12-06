@@ -4,12 +4,48 @@ import QtQuick.Layouts
 
 Item {
     id: root
+    property bool sessionActive: true
+    property bool sessionHadFrozenImage: false
+    visible: sessionActive
+    function endSession() {
+        sessionActive = false
+        advancedMenu.close()
+        audioSelector.resetSession()
+        ocrLanguageSelector.resetSession()
+        targetSelector.popup.close()
+        windowPicker.popup.close()
+        imageFormatSelector.popup.close()
+        videoFormatSelector.popup.close()
+        videoCodecSelector.popup.close()
+        videoEncoderSelector.popup.close()
+        uploadDestinationSelector.popup.close()
+        errorToastTimer.stop()
+        errorToast.opacity = 0
+    }
+    function beginSession() {
+        sessionHadFrozenImage = frozenBackgroundLoader.item !== null
+        optionsExpanded = false
+        captureCursorVisible = false
+        recordCursorVisible = false
+        toolbarX = Qt.binding(function() { return Math.max(16, (root.width - 510) / 2) })
+        toolbarBottom = 14
+        if (optionsScroll.contentItem && optionsScroll.contentItem.contentY !== undefined)
+            optionsScroll.contentItem.contentY = 0
+        selectionMouseArea.dragCursor = Qt.CrossCursor
+        sessionActive = true
+        forceActiveFocus()
+        showStatusMessage()
+    }
     readonly property var audioController: controller
     readonly property string statusMessage: controller.error.length ? controller.error
                                            : controller.pickMessage.length ? controller.pickMessage : controller.upload.error
     function showStatusMessage() {
         if (!errorToast) return
         errorToastTimer.stop()
+        if (!sessionActive) {
+            errorToast.opacity = 0
+            return
+        }
         if (!statusMessage.length) {
             errorToast.opacity = 0
             return
@@ -20,7 +56,7 @@ Item {
     }
     onStatusMessageChanged: showStatusMessage()
     function canUseResultShortcut(action) {
-        if (root.editingOptions) return false
+        if (!root.sessionActive || root.editingOptions) return false
         if (action === "upload" && (!controller.upload.available || controller.upload.busy || !controller.upload.destination.length)) return false
         if (action === "edit" && !controller.editor.trim().length) return false
         if (action === "copy" && controller.action !== "capture") return false
@@ -40,7 +76,7 @@ Item {
         return keys && keys.length ? keys[0] : ""
     }
     Component.onCompleted: showStatusMessage()
-    readonly property bool selecting: !controller.recording || controller.recordingState === "Selecting"
+    readonly property bool selecting: sessionActive && (!controller.recording || controller.recordingState === "Selecting")
     function recordingElapsedText() {
         const seconds = Math.floor(controller.recordingElapsedMs / 1000)
         return Math.floor(seconds / 3600).toString().padStart(2, "0") + ":"
@@ -109,7 +145,7 @@ Item {
     }
     Shortcut {
         sequences: controller.keybindings.cancel
-        enabled: !root.editingOptions
+        enabled: root.sessionActive && !root.editingOptions
         context: Qt.WindowShortcut
         onActivated: controller.recordingControls ? controller.hideRecordingControls() : controller.cancel()
     }
@@ -215,12 +251,19 @@ Item {
         onActivated: controller.setMode("window")
     }
 
-    Image {
+    Loader {
+        id: frozenBackgroundLoader
         anchors.fill: parent
-        source: controller.live || controller.mode === "window" ? ""
-                : "image://frames/" + outputIndex + "?rev=" + controller.frameRevision
-        cache: false
-        fillMode: Image.Stretch
+        // Destroy the captured-image item when idle, not just its visibility.
+        // Cached UI objects must not retain screenshot pixels or textures.
+        active: root.sessionActive && !controller.live && controller.mode !== "window"
+        onLoaded: root.sessionHadFrozenImage = true
+        sourceComponent: Image {
+            objectName: "frozenBackground"
+            source: "image://frames/" + outputIndex + "?rev=" + controller.frameRevision
+            cache: false
+            fillMode: Image.Stretch
+        }
     }
     Item {
         objectName: "selectionDimming"

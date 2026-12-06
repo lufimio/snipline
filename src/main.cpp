@@ -1,7 +1,12 @@
 #include "controller.h"
 #include "desktop.h"
 #include "doctor.h"
+#include "startuptiming.h"
 #include <QApplication>
+#include <QElapsedTimer>
+#include <QFile>
+#include <QScopeGuard>
+#include <cstring>
 
 #include <QCommandLineParser>
 #include <QCoreApplication>
@@ -349,8 +354,22 @@ int main(int argc, char **argv) {
   // Parse first so command names used as option values do not affect whether
   // the process needs a graphical application.
   const bool headless = help || parser.isSet("version") || control || command == "doctor";
+  // Most invocations only forward a command. Do not initialize Wayland, fonts,
+  // widgets or the graphics stack just to send a D-Bus message.
+  //
+  // If no resident exists, re-exec once in GUI mode rather than trying to
+  // upgrade a live QCoreApplication into QApplication. The PID token cannot
+  // accidentally put a child process into GUI mode.
+  const auto guiToken = QByteArray::number(::getpid());
+  const bool guiProcess = qgetenv("_SNIPLINE_GUI_PID") == guiToken;
+  qunsetenv("_SNIPLINE_GUI_PID");
+  const bool traceStartup = snip::startupTimingEnabled();
+  QElapsedTimer clientTimer;
+  if (traceStartup) {
+    clientTimer.start();
+  }
   std::unique_ptr<QCoreApplication> app;
-  if (headless) {
+  if (headless || !guiProcess) {
     app = std::make_unique<QCoreApplication>(argc, argv);
   } else {
     QQuickStyle::setStyle("Basic");
@@ -369,10 +388,27 @@ int main(int argc, char **argv) {
     return snip::doctor();
   }
   snip::Config config;
+  auto bus = QDBusConnection::sessionBus();
+  if (!bus.isConnected()) {
+    return fail("A session D-Bus is required for single-instance operation.");
+  }
+  const bool residentActive = bus.interface()->isServiceRegistered(service).value();
+  const auto traceClient = qScopeGuard([&] {
+    if (traceStartup && residentActive) {
+      QTextStream(stderr) << "Snipline client: " << command << " forwarded/validated in "
+                          << clientTimer.elapsed() << " ms (no GUI initialization)" << Qt::endl;
+    }
+  });
+  if (residentActive && (parser.isSet("directory") || parser.isSet("format") ||
+                         parser.isSet("theme") || parser.isSet("config") || parser.isSet("tray"))) {
+    return fail("An instance is running. Quit it before changing directory, "
+                "format, theme, config, or tray mode.");
+  }
   QString configError;
-  if (!control && !config.loadFile(parser.isSet("config") ? parser.value("config")
-                                                          : snip::Config::defaultPath(),
-                                   !parser.isSet("config"), &configError)) {
+  if (!control && !residentActive &&
+      !config.loadFile(parser.isSet("config") ? parser.value("config")
+                                              : snip::Config::defaultPath(),
+                       !parser.isSet("config"), &configError)) {
     return fail(configError);
   }
   const QString target = args.value(1, config.target);
@@ -412,16 +448,7 @@ int main(int argc, char **argv) {
   const auto encoder = parser.value("encoder");
   const int systemAudio = booleanOverride(parser, "system-audio", "no-system-audio");
   const int microphone = booleanOverride(parser, "microphone", "no-microphone");
-  auto bus = QDBusConnection::sessionBus();
-  if (!bus.isConnected()) {
-    return fail("A session D-Bus is required for single-instance operation.");
-  }
-  if (bus.interface()->isServiceRegistered(service).value()) {
-    if (parser.isSet("directory") || parser.isSet("format") || parser.isSet("theme") ||
-        parser.isSet("config") || parser.isSet("tray")) {
-      return fail("An instance is running. Quit it before changing directory, "
-                  "format, theme, config, or tray mode.");
-    }
+  if (residentActive) {
     if (command == "daemon") {
       return 0;
     }
@@ -484,7 +511,7 @@ int main(int argc, char **argv) {
       }
       return reply.value().isEmpty() ? 0 : fail(reply.value());
     }
-    const QDBusReply<QString> reply = remote.call("CaptureWithMode", target, live);
+    const QDBusReply<QString> reply = remote.call("CaptureConfigured", action, recognitionLive);
     if (!reply.isValid()) {
       return fail(reply.error().message());
     }
@@ -505,7 +532,12 @@ int main(int argc, char **argv) {
     return 0;
   }
   if (!qobject_cast<QGuiApplication *>(app.get())) {
-    return fail("Capture requires a graphical session.");
+    const auto executable = QFile::encodeName(QCoreApplication::applicationFilePath());
+    qputenv("_SNIPLINE_GUI_PID", guiToken);
+    ::execv(executable.constData(), argv);
+    const auto error = QString::fromLocal8Bit(std::strerror(errno));
+    qunsetenv("_SNIPLINE_GUI_PID");
+    return fail("Could not start the graphical resident: " + error);
   }
 
   QString directory = parser.value("directory");

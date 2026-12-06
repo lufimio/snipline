@@ -4,6 +4,7 @@
 #include <QProcess>
 #include <QTemporaryDir>
 #include <QFile>
+#include <QDir>
 #include <QProcessEnvironment>
 #include <QtTest>
 
@@ -96,14 +97,29 @@ private slots:
         auto bus = QDBusConnection::sessionBus();
         QVERIFY(bus.isConnected());
         QTRY_VERIFY(bus.interface()->isServiceRegistered("io.github.snipline.Application").value());
+        // A relay must use the resident's configuration, not reopen the client's
+        // default config or initialize any graphical platform.
+        QVERIFY(QDir(configDirectory.path()).mkdir("snipline"));
+        QFile clientConfig(configDirectory.filePath("snipline/config.json"));
+        QVERIFY(clientConfig.open(QIODevice::WriteOnly));
+        clientConfig.write("deliberately invalid client configuration");
+        clientConfig.close();
         auto run = [&binary](QStringList arguments, QString *error = nullptr) {
             QProcess client;
+            auto environment = QProcessEnvironment::systemEnvironment();
+            environment.insert("QT_QPA_PLATFORM", "nonexistent-snipline-relay-platform");
+            environment.insert("SNIPLINE_TRACE_STARTUP", "1");
+            client.setProcessEnvironment(environment);
             client.start(binary, arguments);
             if (!client.waitForFinished(5000)) return -1;
             if (error) *error = QString::fromUtf8(client.readAllStandardError());
             return client.exitCode();
         };
         QCOMPARE(run({"daemon"}), 0);
+        QString trace;
+        QCOMPARE(run({"daemon"}, &trace), 0);
+        QCOMPARE(trace.contains("Snipline client:"),
+                 qEnvironmentVariable("SNIPLINE_EXPECT_TIMING_LOGS") == "1");
         QCOMPARE(run({"daemon", "--config", config.fileName()}), 1);
         QCOMPARE(run({"daemon", "--config", configDirectory.filePath("missing.json")}), 1);
         QCOMPARE(run({"cancel"}), 0);
@@ -153,6 +169,7 @@ private slots:
         QVERIFY(resident.waitForFinished(5000));
         QCOMPARE(resident.exitCode(), 0);
         QVERIFY(!bus.interface()->isServiceRegistered("io.github.snipline.Application").value());
+        QVERIFY(clientConfig.remove());
         resident.start(binary, {"daemon", "--tray"});
         QVERIFY(resident.waitForStarted());
         QTRY_VERIFY(bus.interface()->isServiceRegistered("io.github.snipline.Application").value());

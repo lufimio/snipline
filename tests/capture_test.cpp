@@ -3,13 +3,16 @@
 #include <QFile>
 #include <QSignalSpy>
 #include <QTemporaryDir>
+#include <QDir>
+#include <QLocalServer>
+#include <QLocalSocket>
 #include <QtTest>
 
 using namespace snip;
 
 class CaptureTest : public QObject {
     Q_OBJECT
-    QByteArray m_path, m_desktop;
+    QByteArray m_path, m_desktop, m_signature;
     QTemporaryDir m_dir;
     void script(const QString &name, const QByteArray &body)
     {
@@ -26,6 +29,75 @@ class CaptureTest : public QObject {
         script("hyprctl", "printf '%s' '[{\"name\":\"test\",\"x\":0,\"y\":0,\"width\":2,\"height\":2,\"scale\":1,\"transform\":0}]'\n");
     }
 private slots:
+    void directHyprlandDiscoveryIsFreshAndCancellable()
+    {
+        const auto runtime = qgetenv("XDG_RUNTIME_DIR");
+        const auto signature = qgetenv("HYPRLAND_INSTANCE_SIGNATURE");
+        qputenv("XDG_RUNTIME_DIR", m_dir.path().toUtf8());
+        qputenv("HYPRLAND_INSTANCE_SIGNATURE", "snipline-fixture");
+        const auto restore = qScopeGuard([&] {
+            qputenv("XDG_RUNTIME_DIR", runtime);
+            qputenv("HYPRLAND_INSTANCE_SIGNATURE", signature);
+        });
+        const auto socketDir = m_dir.filePath("hypr/snipline-fixture");
+        QVERIFY(QDir().mkpath(socketDir));
+        QLocalServer server;
+        QVERIFY(server.listen(socketDir + "/.socket.sock"));
+        int queries = 0;
+        QByteArray response = "[{\"name\":\"test\",\"x\":0,\"y\":0,\"width\":2,\"height\":2,\"scale\":1,\"transform\":0}]";
+        connect(&server, &QLocalServer::newConnection, &server, [&] {
+            auto *socket = server.nextPendingConnection();
+            connect(socket, &QLocalSocket::disconnected, socket, &QObject::deleteLater);
+            connect(socket, &QLocalSocket::readyRead, socket, [&, socket] {
+                QCOMPARE(socket->readAll(), QByteArray("j/monitors"));
+                ++queries;
+                // Fragment the response to exercise streaming and EOF handling.
+                const auto body = response;
+                socket->write(body.left(body.size() / 2));
+                QTimer::singleShot(0, socket, [socket, body] {
+                    socket->write(body.mid(body.size() / 2));
+                    socket->disconnectFromServer();
+                });
+            });
+        });
+        script("hyprctl", "exit 99\n"); // Direct IPC must not spawn this.
+        script("grim", "printf 'P3\\n2 2\\n255\\n255 0 0 255 0 0 255 0 0 255 0 0\\n'\n");
+        GrimCapture capture;
+        QSignalSpy ready(&capture, &CaptureBackend::ready);
+        QSignalSpy failed(&capture, &CaptureBackend::failed);
+        capture.startLive();
+        QTRY_COMPARE(ready.count(), 1);
+        QCOMPARE(queries, 1);
+        const auto initial = qvariant_cast<QVector<Frame>>(ready[0][0]);
+        QVERIFY(initial[0].image.isNull());
+        capture.captureLive({initial[0].output});
+        QTRY_COMPARE(ready.count(), 2);
+        QCOMPARE(queries, 3); // Still check the layout before AND after pixels.
+        QCOMPARE(failed.count(), 0);
+        response.replace("\"width\":2", "\"width\":3");
+        capture.captureLive({initial[0].output});
+        QTRY_COMPARE(failed.count(), 1);
+        QVERIFY(failed.last()[0].toString().contains("layout"));
+        response = "not JSON";
+        capture.startLive();
+        QTRY_COMPARE(failed.count(), 2); // Do not hide invalid IPC data behind hyprctl.
+        capture.startLive();
+        capture.cancel();
+        QTest::qWait(50);
+        QCOMPARE(ready.count(), 2);
+        QCOMPARE(failed.count(), 2);
+        // If the local socket exists but cannot accept connections, preserve
+        // the existing CLI compatibility path.
+        server.close();
+        QLocalServer::removeServer(socketDir + "/.socket.sock");
+        QFile unavailableSocket(socketDir + "/.socket.sock");
+        QVERIFY(unavailableSocket.open(QIODevice::WriteOnly));
+        unavailableSocket.close();
+        validDiscovery();
+        capture.startLive();
+        QTRY_COMPARE(ready.count(), 3);
+        QCOMPARE(failed.count(), 2);
+    }
     void crossOutputAcquisition_data()
     {
         QTest::addColumn<QString>("desktop");
@@ -82,6 +154,8 @@ private slots:
         QVERIFY(m_dir.isValid());
         m_path = qgetenv("PATH");
         m_desktop = qgetenv("XDG_CURRENT_DESKTOP");
+        m_signature = qgetenv("HYPRLAND_INSTANCE_SIGNATURE");
+        qunsetenv("HYPRLAND_INSTANCE_SIGNATURE"); // Never use the real compositor in fixtures.
         qputenv("PATH", m_dir.path().toUtf8()); // Only controlled test executables.
         qputenv("XDG_CURRENT_DESKTOP", "Hyprland");
     }
@@ -89,6 +163,7 @@ private slots:
     {
         qputenv("PATH", m_path);
         qputenv("XDG_CURRENT_DESKTOP", m_desktop);
+        qputenv("HYPRLAND_INSTANCE_SIGNATURE", m_signature);
     }
     void frozenAcquisitionAndVerification()
     {

@@ -5,6 +5,7 @@
 #include <QPointer>
 #include <QProcess>
 #include <functional>
+class QLocalSocket;
 
 namespace snip {
 
@@ -16,11 +17,14 @@ public:
   virtual void start() = 0;
   virtual void startLive() = 0;
   virtual void captureLive(const QVector<Output> &expected) = 0;
+
   virtual void captureRecording(const QVector<Output> &expected, const QString &outputName) {
     Q_UNUSED(outputName)
     captureLive(expected);
   }
+
   virtual bool requiresWayland() const { return true; }
+
   virtual void verifyLayout(const QVector<Output> &expected) = 0;
   virtual void cancel() = 0;
 signals:
@@ -43,15 +47,18 @@ public:
 
 private:
   using Completion = std::function<void(QByteArray, QString)>;
-  void run(const QString &program, const QStringList &arguments,
-           Completion complete, qsizetype limit = 1024 * 1024);
+  void run(const QString &program, const QStringList &arguments, Completion complete,
+           qsizetype limit = 1024 * 1024);
   void discover(std::function<void(QVector<Output>)> complete);
+  bool queryHyprlandOutputs(Completion complete);
   void nextFrame();
   Compositor m_compositor;
   QPointer<QProcess> m_process;
+  QPointer<QLocalSocket> m_socket;
   QVector<Output> m_outputs;
   QVector<Output> m_expected;
   QVector<Frame> m_frames;
+  bool m_preparingSelector = false;
 };
 
 } // namespace snip

@@ -14,6 +14,7 @@
 #include "windowpicker.h"
 #include "windows.h"
 #include <QDBusObjectPath>
+#include <QElapsedTimer>
 #include <QJsonArray>
 #include <QPointer>
 #include <QQuickImageProvider>
@@ -252,6 +253,7 @@ public:
 public slots:
   Q_SCRIPTABLE QString Capture(const QString &mode);
   Q_SCRIPTABLE QString CaptureWithMode(const QString &mode, bool live);
+  Q_SCRIPTABLE QString CaptureConfigured(const QString &mode, int live);
   Q_SCRIPTABLE QString Recognize(const QString &kind, const QString &target, const QString &file);
   Q_SCRIPTABLE QString RecognizeWithMode(const QString &kind, const QString &target,
                                          const QString &file, int live);
@@ -280,8 +282,16 @@ signals:
   void changed();
   void fileSaved(const QString &filename, bool image);
 
+private slots:
+  void warmOverlays();
+
 private:
   void showFrames(QVector<Frame> frames);
+  void prepareOverlayEngine();
+  void warmOverlayFrames(QVector<Frame> frames);
+  std::unique_ptr<QQuickView> createOverlayView(const Output &output, int index, bool trace,
+                                                QString *error);
+  void discardCachedOverlays();
   QVector<Output> expectedLayout() const;
   void afterHidden();
   void hideOverlays();
@@ -390,6 +400,11 @@ private:
   Theme m_theme;
   FrameProvider *m_provider = nullptr;
   std::unique_ptr<QQmlEngine> m_engine;
+  QVector<QPointer<QQuickView>> m_retiredViews;
+  QVector<Output> m_cachedOutputs;
+  std::vector<std::unique_ptr<QQuickView>> m_cachedViews;
+  bool m_warmingOverlays = false;
+  QElapsedTimer m_selectionTimer;
   std::vector<std::unique_ptr<QQuickView>> m_views;
 };
 

@@ -5,6 +5,13 @@ import QtQuick.Window
 
 ToolButton {
     id: control
+    function resetSession() {
+        dropdown.close()
+        search.clear()
+        sourceList.restoring = false
+        sourceList.rememberedY = 0
+        sourceList.contentY = 0
+    }
     property var controller
     implicitWidth: 146
     implicitHeight: 29
@@ -188,10 +195,13 @@ ToolButton {
                             checked: modelData.selected
                             Accessible.name: modelData.label
                             onClicked: {
+                                // Toggling can replace this delegate's model
+                                // context. Keep the method before that happens.
+                                const restoreScroll = sourceList.restoreScroll
                                 sourceList.rememberedY = sourceList.contentY
                                 sourceList.restoring = true
                                 control.controller.toggleAudioSource(modelData.id)
-                                Qt.callLater(sourceList.restoreScroll)
+                                Qt.callLater(restoreScroll)
                             }
                             contentItem: RowLayout {
                                 Glyph {

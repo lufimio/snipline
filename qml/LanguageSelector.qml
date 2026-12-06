@@ -5,6 +5,10 @@ import QtQuick.Window
 
 ToolButton {
     id: control
+    function resetSession() {
+        dropdown.close()
+        search.clear()
+    }
     property var recognition
     property bool locked: false
     property alias popup: dropdown

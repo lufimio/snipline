@@ -4,8 +4,9 @@ project(snipline VERSION 0.1.0 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
+option(SNIPLINE_ENABLE_TIMING_LOGS "Compile opt-in startup timing diagnostics" OFF)
 include(CTest)
-find_package(Qt6 6.5 REQUIRED COMPONENTS Core Gui Widgets Quick QuickControls2 DBus Svg)
+find_package(Qt6 6.5 REQUIRED COMPONENTS Core Gui Widgets Network Quick QuickControls2 DBus Svg)
 find_package(LayerShellQt REQUIRED)
 find_package(PkgConfig REQUIRED)
 find_package(CURL REQUIRED)
@@ -54,8 +55,10 @@ target_compile_definitions(snipline_recognition_worker PRIVATE ZX_USE_UTF8)
 target_link_libraries(snipline_recognition_worker PRIVATE Qt6::Gui PkgConfig::ZXing)
 target_compile_options(snipline_recognition_worker PRIVATE -Wall -Wextra -Wpedantic)
 add_library(snipline_app STATIC src/capture.cpp src/controller.cpp src/windows.cpp src/surfacebarrier.cpp src/windowpicker.cpp src/notification.cpp src/recorder.cpp src/audiosources.cpp src/pulsetap.cpp src/recognition.cpp src/uploader.cpp)
+target_compile_definitions(snipline_app PUBLIC
+    SNIPLINE_ENABLE_TIMING_LOGS=$<BOOL:${SNIPLINE_ENABLE_TIMING_LOGS}>)
 add_dependencies(snipline_app snipline_encoder_probe snipline_recognition_worker)
-target_link_libraries(snipline_app PUBLIC CURL::libcurl snipline_core Qt6::Quick
+target_link_libraries(snipline_app PUBLIC CURL::libcurl snipline_core Qt6::Network Qt6::Quick
     Qt6::QuickControls2 Qt6::DBus LayerShellQt::Interface snipline_protocols PkgConfig::GStreamer PkgConfig::PulseAudio)
 target_compile_options(snipline_app PRIVATE -Wall -Wextra -Wpedantic)
 qt_add_executable(snipline src/main.cpp src/doctor.cpp src/desktop.cpp)
@@ -173,6 +176,7 @@ if(BUILD_TESTING)
         target_link_libraries(snipline_instance_tests PRIVATE Qt6::Test Qt6::DBus)
         add_test(NAME instance COMMAND ${DBUS_RUN_SESSION} --
             ${CMAKE_COMMAND} -E env "SNIPLINE_BINARY=$<TARGET_FILE:snipline>"
+            "SNIPLINE_EXPECT_TIMING_LOGS=$<BOOL:${SNIPLINE_ENABLE_TIMING_LOGS}>"
             "QT_QPA_PLATFORM=offscreen" $<TARGET_FILE:snipline_instance_tests>)
     endif()
 endif()

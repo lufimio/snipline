@@ -227,6 +227,18 @@ Recent metadata is bounded, deduplicated, hidden while locked, and clearing it
 does not delete original files. Tray-host rendering and XDG autostart still need
 manual validation on the target desktop.
 
+Startup warmup queries output metadata and builds inactive, hidden QML trees;
+it does not request desktop pixels. Regression tests verify no image acquisition,
+no frozen-image item, empty image-provider buffers, and reuse on a later real
+capture. Failed/cancelled warmup must not show an error notification or reopen
+the selector.
+
+Hyprland output discovery can query its local control socket directly. A local
+socket fixture covers fragmented replies, fresh before/after-capture layout
+checks, changed layouts, malformed JSON, cancellation, and CLI fallback when
+the socket cannot connect. Real Hyprland IPC performance and hidden-window
+warmup still need desktop retesting; frozen capture continues to use grim.
+
 ## Manual validation checklist
 
 Use [`manual-testing.md`](manual-testing.md) for the complete acceptance checklist,
