@@ -30,6 +30,7 @@
 #include <QQmlContext>
 #include <QQmlEngine>
 #include <QQuickItem>
+#include <QRegularExpression>
 #include <QScreen>
 #include <QSet>
 #include <QUrl>
@@ -167,14 +168,15 @@ Controller::Controller(QString directory, QByteArray format, QString themePath, 
   connect(m_upload, &Uploader::failed, this, [this](const QString &error) {
     m_savedNotifications.closeProgress(m_uploadToken);
     if (!m_sessionLocked) {
-      notify("Upload failed", error);
+      notify("Upload failed", error, {}, &m_uploadConfig);
     }
   });
   connect(m_upload, &Uploader::cancelled, this, [this] {
     m_savedNotifications.closeProgress(m_uploadToken);
     if (!m_sessionLocked) {
       notify("Upload cancelled",
-             "The saved file was kept. Data already received by the host may remain there.");
+             "The saved file was kept. Data already received by the host may remain there.", {},
+             &m_uploadConfig);
     }
   });
   connect(m_upload, &Uploader::completed, this,
@@ -201,9 +203,9 @@ Controller::Controller(QString directory, QByteArray format, QString themePath, 
                      url.toString(QUrl::FullyEncoded) +
                      (clipboard ? "\nLink copied to the clipboard." : "\nClipboard unavailable.");
             }
-            if (m_config.notifications) {
+            if (m_uploadConfig.notifications) {
               m_savedNotifications.show(lens ? "Google Lens" : "Upload complete", body,
-                                        m_config.notificationTimeout, open);
+                                        m_uploadConfig.notificationTimeout, open);
             }
           });
   m_transitionTimeout.setSingleShot(true);
@@ -228,6 +230,7 @@ Controller::Controller(QString directory, QByteArray format, QString themePath, 
       autoSelectWindowAudio();
     }
     emit changed();
+    QTimer::singleShot(0, this, &Controller::advanceRequest);
   });
   m_recordCaptureTimer.setTimerType(Qt::PreciseTimer);
   connect(&m_recordCaptureTimer, &QTimer::timeout, this, &Controller::acquireRecordingFrame);
@@ -260,11 +263,12 @@ Controller::Controller(QString directory, QByteArray format, QString themePath, 
     m_recorder->cancel();
     if (m_recordSession.state() == RecordingSession::State::Failed) {
       const auto error = m_recordSession.error();
+      const auto completionConfig = m_config;
       m_lastRecordingError = error;
       const bool quit = m_quitAfterRecording;
       release();
       qWarning().noquote() << error;
-      notify("Recording failed", error);
+      notify("Recording failed", error, {}, &completionConfig);
       if (quit) {
         QGuiApplication::quit();
       }
@@ -303,12 +307,14 @@ Controller::Controller(QString directory, QByteArray format, QString themePath, 
     const auto postAction = m_postRecordingAction;
     const auto editorCommand = m_config.videoEditor;
     const auto uploadDestination = m_postUploadDestination;
+    auto completionConfig = m_config;
+    completionConfig.uploadDestination = m_upload->destination();
     release();
     emit fileSaved(path, false);
-    openResult(path, postAction, editorCommand, uploadDestination);
+    openResult(path, postAction, editorCommand, uploadDestination, &completionConfig);
     qInfo().noquote() << body;
     if (shouldNotifySaved(postAction)) {
-      notifySaved("Recording saved", body, path, editorCommand, false);
+      notifySaved("Recording saved", body, path, editorCommand, false, &completionConfig);
     }
     if (quit) {
       QGuiApplication::quit();
@@ -434,6 +440,7 @@ Controller::Controller(QString directory, QByteArray format, QString themePath, 
     } else {
       emit changed();
     }
+    QTimer::singleShot(0, this, &Controller::advanceRequest);
   });
   connect(m_windows, &WindowBackend::failed, this, &Controller::fail);
   connect(m_windows, &WindowBackend::closed, this, [this](const QString &id) {
@@ -458,6 +465,7 @@ Controller::Controller(QString directory, QByteArray format, QString themePath, 
               m_phase = Phase::Selecting;
               m_busy = false;
               emit changed();
+              QTimer::singleShot(0, this, &Controller::advanceRequest);
             } else if (m_phase == Phase::CapturingLiveWindow) {
               // Revalidate after acquisition too, before committing anything.
               m_provider->window = image;
@@ -530,6 +538,178 @@ QString Controller::Capture(const QString &mode) {
   return CaptureWithMode(mode, false);
 }
 
+QString Controller::Execute(const QString &json) {
+  if (m_recording || m_busy || !m_views.empty() || m_request) {
+    return "A capture or recording is already active.";
+  }
+  if (m_sessionLocked) {
+    return "Cannot execute actions while the session is locked.";
+  }
+  if (json.size() > 65536) {
+    return "Action request exceeds 64 KiB.";
+  }
+  QJsonParseError parse;
+  const auto doc = QJsonDocument::fromJson(json.toUtf8(), &parse);
+  if (parse.error != QJsonParseError::NoError || !doc.isObject()) {
+    return "Invalid action request JSON.";
+  }
+  ActionRequest request;
+  QString error;
+  Config defaults = m_config;
+  defaults.directory = m_directory;
+  defaults.recordingDirectory = m_recordDirectory;
+  defaults.format = m_format;
+  if (!ActionRequest::parse(doc.object(), defaults, &request, &error)) {
+    return error;
+  }
+  if (request.command == "record") {
+    RecordingOptions options;
+    options.directory = request.config.recordingDirectory;
+    options.filenameTemplate = request.config.filenameTemplate;
+    options.format = request.config.recordingFormat;
+    options.codec = request.config.recordingCodec;
+    options.encoder = request.config.recordingEncoder;
+    options.fps = request.config.recordingFps;
+    options.systemAudio = request.config.systemAudio;
+    options.microphone = request.config.microphone;
+    error = VideoRecorder::check(options);
+    if (!error.isEmpty()) {
+      return error;
+    }
+  }
+  if (request.resultAction == "upload" &&
+      (!m_upload->available() || m_upload->busy() ||
+       !m_upload->hasDestination(request.config.uploadDestination))) {
+    return "Choose an available upload destination.";
+  }
+  if (request.command == "lens" && (!m_upload->available() || m_upload->busy() ||
+                                    !m_upload->hasDestination(request.config.lensDestination))) {
+    return "Choose an available Lens destination.";
+  }
+  if (request.resultAction == "edit" &&
+      (request.command == "record" ? request.config.videoEditor : request.config.screenshotEditor)
+          .isEmpty()) {
+    return "An editor command is required for --action edit.";
+  }
+  if (!request.config.uploadDestination.isEmpty() && doc.object().contains("service") &&
+      !m_upload->hasDestination(request.config.uploadDestination)) {
+    return "Unknown upload destination.";
+  }
+  m_requestDefaults = m_config;
+  m_requestDirectory = m_directory;
+  m_requestRecordDirectory = m_recordDirectory;
+  m_requestFormat = m_format;
+  m_requestUploader = m_upload->destination();
+  m_config = request.config;
+  m_directory = request.config.directory;
+  m_recordDirectory = request.config.recordingDirectory;
+  m_format = request.config.format;
+  m_recognition.setPreferredLanguages(request.config.ocrLanguages);
+  m_upload->setDestination(request.config.uploadDestination);
+  m_requestSelectionComplete =
+      request.target == "monitor" || !request.region.isEmpty() || !request.window.isEmpty();
+  const auto target = request.target;
+  const bool live = request.config.live;
+  m_request = std::move(request);
+  error = CaptureWithMode(target, live);
+  if (!error.isEmpty()) {
+    restoreRequestDefaults();
+  }
+  return error;
+}
+
+void Controller::restoreRequestDefaults() {
+  m_request.reset();
+  m_requestSelectionComplete = false;
+  if (!m_requestDefaults) {
+    return;
+  }
+  m_config = *m_requestDefaults;
+  m_requestDefaults.reset();
+  m_directory = m_requestDirectory;
+  m_recordDirectory = m_requestRecordDirectory;
+  m_format = m_requestFormat;
+  m_upload->setDestination(m_requestUploader);
+}
+
+void Controller::finishMinimalSelection() {
+  if (!minimalSelection()) {
+    return;
+  }
+  m_requestSelectionComplete = true;
+  advanceRequest();
+}
+
+void Controller::advanceRequest() {
+  if (!m_request || m_phase != Phase::Selecting || m_busy || !m_provider) {
+    return;
+  }
+  if (!m_request->window.isEmpty() && m_windowId.isEmpty()) {
+    if (!m_windows->unavailableReason().isEmpty()) {
+      if (!m_windows->unavailableReason().startsWith("Discovering")) {
+        fail(m_windows->unavailableReason());
+      }
+      return;
+    }
+    QStringList matches;
+    for (const auto &value : windows()) {
+      const auto window = value.toMap();
+      for (const auto &key : {"id", "identifier", "address", "appId"}) {
+        auto wanted = m_request->window;
+        auto candidate = window.value(key).toString();
+        if (QString(key) == "address") {
+          wanted.remove(QRegularExpression("^0x"));
+          candidate.remove(QRegularExpression("^0x"));
+        }
+        if (!candidate.isEmpty() && candidate == wanted) {
+          matches.append(window.value("id").toString());
+          break;
+        }
+      }
+    }
+    if (matches.size() != 1) {
+      fail(matches.isEmpty() ? "No window matches --window."
+                             : "--window is ambiguous; use an exact address or identifier.");
+      return;
+    }
+    selectWindow(matches.first());
+    if (!m_request || m_busy) {
+      return;
+    }
+  }
+  if (m_recording && audioLoading()) {
+    return;
+  }
+  if (m_recording && !m_request->audioIds.isEmpty()) {
+    if (audioLoading()) {
+      return;
+    }
+    if (!m_audioSources->error().isEmpty()) {
+      fail(m_audioSources->error());
+      return;
+    }
+    for (const auto &id : m_request->audioIds) {
+      if (!m_knownAudioSources.contains(id)) {
+        fail("Requested audio source is unavailable: " + id);
+        return;
+      }
+    }
+    m_audioUserEdited = true;
+    m_manualAudioIds = m_request->audioIds;
+    m_autoAudioIds.clear();
+    m_suppressedAudioIds.clear();
+    m_request->audioIds.clear();
+  }
+  if (!m_request->noUi || !m_requestSelectionComplete || !canConfirm()) {
+    return;
+  }
+  const auto result = m_request->resultAction;
+  confirmWithAction(result);
+  if (m_request && !m_busy && !m_pickMessage.isEmpty()) {
+    fail(m_pickMessage);
+  }
+}
+
 QString Controller::CaptureConfigured(const QString &mode, int live) {
   if (live < -1 || live > 1) {
     return "Capture timing must be -1 (config default), 0 (frozen) or 1 (live).";
@@ -549,6 +729,7 @@ QString Controller::CaptureWithMode(const QString &mode, bool live) {
     return QStringLiteral("A selection is already active.");
   }
   closeRecognition();
+  m_recognition.setPreferredLanguages(m_config.ocrLanguages);
   m_warmingOverlays = false;
   if (m_capture->requiresWayland() && QGuiApplication::platformName() != "wayland") {
     return QStringLiteral("Capture requires the Qt Wayland platform. Set "
@@ -562,10 +743,44 @@ QString Controller::CaptureWithMode(const QString &mode, bool live) {
   m_windowGeometry.clear();
   m_pickMessage.clear();
   m_live = live;
+  m_screenshotCursor = m_request && m_request->cursor;
+  m_recordCursor = m_request && m_request->cursor;
+  if (m_request && m_request->command != "capture" && m_request->command != "record") {
+    m_recognitionAction = m_request->command;
+  }
+  if (m_request) {
+    m_captureDisposition = m_request->resultAction;
+    m_postRecordingAction = m_request->resultAction;
+    if (m_request->resultAction == "upload") {
+      m_postUploadDestination = m_config.uploadDestination;
+    }
+  }
+  updateCursorCapture();
   m_phase = Phase::Preparing;
   m_error.clear();
   m_selection.clear();
   m_busy = true;
+  if (m_request && m_request->command == "record") {
+    m_recordOptions = {};
+    m_recordOptions.directory = m_recordDirectory;
+    m_recordOptions.filenameTemplate = m_config.filenameTemplate;
+    m_recordOptions.format = m_config.recordingFormat;
+    m_recordOptions.codec = m_config.recordingCodec;
+    m_recordOptions.encoder = m_config.recordingEncoder;
+    m_recordOptions.fps = m_config.recordingFps;
+    m_recordOptions.systemAudio = m_config.systemAudio;
+    m_recordOptions.microphone = m_config.microphone;
+    m_recordOptions.systemAudioDevice = m_config.systemAudioDevice;
+    m_recordOptions.microphoneDevice = m_config.microphoneDevice;
+    m_recordOptions.outputFile = m_request->outputFile;
+    m_recording = true;
+    m_captureLive = m_live;
+    m_live = true;
+    m_recordSession.begin(m_mode, m_config.countdown, m_config.maxDuration);
+  }
+  if (m_request && (m_request->command == "qr" || m_request->command == "ocr")) {
+    m_recognition.prepare(m_request->command);
+  }
   emit changed();
   // Window picking needs output geometry, not a desktop snapshot. Its frozen
   // pixels come exclusively from the isolated window selected in the list.
@@ -721,6 +936,43 @@ void Controller::showFrames(QVector<Frame> frames) {
     outputs.push_back(frame.output);
   }
   m_selection.setBounds(desktopBounds(outputs));
+  if (m_request) {
+    m_phase = Phase::Selecting;
+    m_busy = false;
+    if (!m_request->region.isEmpty()) {
+      if (!desktopBounds(outputs).contains(m_request->region)) {
+        fail("Requested region is outside the current output layout.");
+        return;
+      }
+      m_selection.setRect(m_request->region);
+    } else if (m_mode == "monitor") {
+      int index = 0;
+      if (!m_request->monitor.isEmpty()) {
+        index = -1;
+        for (int i = 0; i < outputs.size(); ++i) {
+          if (outputs[i].name == m_request->monitor) {
+            index = i;
+          }
+        }
+        if (index < 0) {
+          fail("Requested monitor is unavailable.");
+          return;
+        }
+      }
+      selectMonitor(index);
+    }
+    if (m_recording) {
+      beginAudioSelection();
+    }
+    // Fully specified no-UI requests never create or map a selector surface.
+    if (m_request->noUi && m_requestSelectionComplete) {
+      if (m_mode == "window") {
+        m_windows->start();
+      }
+      advanceRequest();
+      return;
+    }
+  }
   const bool reuseOverlays =
       m_cachedOutputs == outputs && m_cachedViews.size() == size_t(outputs.size());
   if (reuseOverlays) {
@@ -749,7 +1001,7 @@ void Controller::showFrames(QVector<Frame> frames) {
   }
   m_busy = false;
   m_phase = Phase::Selecting;
-  if (m_mode == "monitor") {
+  if (m_mode == "monitor" && !m_request) {
     selectMonitor(0);
   }
   for (const auto &view : m_views) {
@@ -774,6 +1026,7 @@ void Controller::showFrames(QVector<Frame> frames) {
     refreshAudioSources();
   }
   emit changed();
+  advanceRequest();
 }
 
 bool Controller::selectionOptionsEditable() const {
@@ -786,6 +1039,7 @@ void Controller::setAction(const QString &action) {
        action != "lens")) {
     return;
   }
+  const bool previousCursor = includeCursor();
   m_recognitionAction =
       (action == "qr" || action == "ocr" || action == "lens") ? action : QString{};
   m_recognition.prepare(action);
@@ -809,6 +1063,9 @@ void Controller::setAction(const QString &action) {
                        m_config.systemAudioDevice,
                        m_config.microphoneDevice,
                        false,
+                       {},
+                       "auto",
+                       "auto",
                        {}};
     m_recordOptions.codec = m_config.recordingCodec;
     m_recordOptions.encoder = m_config.recordingEncoder;
@@ -839,6 +1096,28 @@ void Controller::setAction(const QString &action) {
     } else {
       m_live = true;
     }
+  }
+  updateCursorCapture();
+  if (!m_recording && !m_live && previousCursor != includeCursor()) {
+    restartSelection(m_mode, false);
+  }
+  emit changed();
+}
+
+void Controller::updateCursorCapture() {
+  m_capture->setIncludeCursor(includeCursor());
+  m_windows->setIncludeCursor(includeCursor());
+}
+
+void Controller::setIncludeCursor(bool include) {
+  if (!selectionOptionsEditable() || (action() != "capture" && action() != "record") ||
+      include == includeCursor()) {
+    return;
+  }
+  (m_recording ? m_recordCursor : m_screenshotCursor) = include;
+  updateCursorCapture();
+  if (!m_recording && !m_live) {
+    restartSelection(m_mode, false);
   }
   emit changed();
 }
@@ -1035,6 +1314,7 @@ void Controller::setLive(bool live) {
 }
 
 void Controller::restartSelection(const QString &mode, bool live) {
+  updateCursorCapture();
   if (!m_provider || m_views.empty()) {
     return;
   }
@@ -1191,6 +1471,7 @@ void Controller::selectWindow(const QString &id) {
   if (!m_live) {
     m_busy = true;
     m_phase = Phase::FreezingWindow;
+    updateCursorCapture();
     m_windows->capture(id);
   } else {
     m_phase = Phase::Selecting;
@@ -1307,6 +1588,9 @@ void Controller::finishWindowPick(const QStringList &ids, const QString &message
   m_pickMessage = message;
   if (message.isEmpty() && !ids.isEmpty()) {
     selectWindow(ids.first()); // Target choice never calls confirm().
+    if (minimalSelection()) {
+      finishMinimalSelection();
+    }
   }
   if (m_windowId.isEmpty() && m_pickMessage.isEmpty()) {
     m_pickMessage = "No capturable window was picked. Click again or use the list.";
@@ -1429,7 +1713,8 @@ void Controller::stopWithAction(const QString &action) {
 }
 
 void Controller::openResult(const QString &path, const QString &action,
-                            const QString &editorCommand, const QString &uploadDestination) {
+                            const QString &editorCommand, const QString &uploadDestination,
+                            const Config *settings) {
   if (m_sessionLocked) {
     return;
   }
@@ -1445,23 +1730,26 @@ void Controller::openResult(const QString &path, const QString &action,
       notify("Could not start editor", error + "\nSaved to " + path);
     }
   } else if (action == "upload" || action == "lens") {
-    beginUpload(path, uploadDestination, action == "lens");
+    beginUpload(path, uploadDestination, action == "lens", settings);
   }
 }
 
 void Controller::notifySaved(const QString &title, const QString &body, const QString &path,
-                             const QString &editorCommand, bool image) {
-  if (!m_config.notifications) {
+                             const QString &editorCommand, bool image, const Config *settings) {
+  const auto &config = settings ? *settings : m_config;
+  if (!config.notifications) {
     return;
   }
   const bool transferable = !m_sessionLocked && m_upload->available() && !m_upload->busy();
-  const auto upload =
-      transferable ? m_upload->resolveDestination(m_upload->destination()) : QString{};
+  const auto upload = transferable
+                          ? m_upload->resolveDestination(settings ? config.uploadDestination
+                                                                  : m_upload->destination())
+                          : QString{};
   QString details = body;
   if (!upload.isEmpty()) {
     details += "\nUpload: " + m_upload->destinationLabel(upload);
   }
-  m_savedNotifications.showSaved(title, details, m_config.notificationTimeout, path,
+  m_savedNotifications.showSaved(title, details, config.notificationTimeout, path,
                                  m_sessionLocked ? QString{} : editorCommand, image, upload);
 }
 
@@ -1511,7 +1799,11 @@ void Controller::confirm() {
   emit changed();
   if (m_live) {
     m_phase = Phase::Hiding;
-    prepareCleanFrame();
+    if (m_views.empty()) {
+      afterHidden();
+    } else {
+      prepareCleanFrame();
+    }
   } else {
     m_phase = Phase::VerifyingFrozen;
     m_capture->verifyLayout(expectedLayout());
@@ -1519,6 +1811,7 @@ void Controller::confirm() {
 }
 
 void Controller::afterHidden() {
+  updateCursorCapture();
   if (m_phase == Phase::RecordingHiding) {
     m_phase = Phase::RecordVerifying;
     m_capture->verifyLayout(expectedLayout());
@@ -1564,9 +1857,12 @@ void Controller::commit() {
 }
 
 void Controller::save(const QImage &image) {
+  auto completionConfig = m_config;
+  completionConfig.uploadDestination = m_upload->destination();
   if (m_recognitionAction == "qr" || m_recognitionAction == "ocr") {
     const auto kind = m_recognitionAction;
     const QImage input = image;
+    m_recognitionConfig = m_config;
     release();
     m_recognition.startImage(kind, input);
     return;
@@ -1583,10 +1879,12 @@ void Controller::save(const QImage &image) {
       return;
     }
     release();
-    notify("Screenshot copied", "Copied to the clipboard without saving a file.");
+    notify("Screenshot copied", "Copied to the clipboard without saving a file.", {},
+           &completionConfig);
     return;
   }
-  const auto saved = saveImage(image, m_directory, m_format, m_config.filenameTemplate);
+  const auto saved = saveImage(image, m_directory, m_format, m_config.filenameTemplate,
+                               m_request ? m_request->outputFile : QString{});
   if (!saved.error.isEmpty()) {
     fail(saved.error);
     return;
@@ -1612,11 +1910,11 @@ void Controller::save(const QImage &image) {
   m_lastCapture = saved.path;
   emit fileSaved(saved.path, true);
   release();
-  openResult(saved.path, postAction, editorCommand, uploadDestination);
+  openResult(saved.path, postAction, editorCommand, uploadDestination, &completionConfig);
   if (shouldNotifySaved(postAction)) {
     notifySaved((copied || !shouldCopy) ? QStringLiteral("Screenshot saved")
                                         : QStringLiteral("Clipboard error"),
-                body, saved.path, editorCommand, true);
+                body, saved.path, editorCommand, true, &completionConfig);
   }
 }
 
@@ -1628,7 +1926,8 @@ void Controller::setLensDestination(const QString &destination) {
   emit changed();
 }
 
-QString Controller::beginUpload(const QString &path, const QString &destination, bool lens) {
+QString Controller::beginUpload(const QString &path, const QString &destination, bool lens,
+                                const Config *settings) {
   const auto reject = [this](const QString &error) {
     if (!m_sessionLocked) {
       notify("Upload unavailable", error);
@@ -1641,16 +1940,17 @@ QString Controller::beginUpload(const QString &path, const QString &destination,
   if (m_upload->busy()) {
     return reject("An upload is already running. Cancel it or wait for it to finish.");
   }
+  m_uploadConfig = settings ? *settings : m_config;
   ++m_uploadToken;
   const auto mime = QMimeDatabase().mimeTypeForFile(path, QMimeDatabase::MatchContent).name();
   m_uploadImage = mime.startsWith("image/");
   m_uploadEditor = m_uploadImage               ? m_config.screenshotEditor
                    : mime.startsWith("video/") ? m_config.videoEditor
                                                : QString{};
-  if (!m_upload->start(path, destination, lens, m_config.uploadTimeout * 1000)) {
+  if (!m_upload->start(path, destination, lens, m_uploadConfig.uploadTimeout * 1000)) {
     return m_upload->error();
   }
-  if (m_config.notifications) {
+  if (m_uploadConfig.notifications) {
     m_savedNotifications.showProgress(lens ? "Uploading for Google Lens" : "Uploading",
                                       QFileInfo(path).fileName() + "\n" + m_upload->status(),
                                       m_uploadToken);
@@ -1718,6 +2018,7 @@ QString Controller::RecognizeWithMode(const QString &kind, const QString &target
   }
   if (!file.isEmpty()) {
     closeRecognition();
+    m_recognitionConfig = m_config;
     m_recognition.startFile(kind, QFileInfo(file).absoluteFilePath());
     return {};
   }
@@ -1774,8 +2075,8 @@ void Controller::recognitionFinished(bool success) {
       }
     }
   }
-  if (m_config.notifications) {
-    m_recognitionNotifications.show(title, body, m_config.notificationTimeout, url);
+  if (m_recognitionConfig.notifications) {
+    m_recognitionNotifications.show(title, body, m_recognitionConfig.notificationTimeout, url);
   }
 }
 
@@ -1914,10 +2215,21 @@ void Controller::release() {
   m_selection.clear();
   m_busy = false;
   m_error.clear();
+  restoreRequestDefaults();
   emit changed();
 }
 
 void Controller::fail(const QString &message) {
+  if (m_request && (m_request->noUi || m_views.empty()) &&
+      (!m_recording || m_recordSession.state() == RecordingSession::State::Selecting)) {
+    const auto completionConfig = m_config;
+    release();
+    m_error = message;
+    qWarning().noquote() << message;
+    notify("Capture failed", message, {}, &completionConfig);
+    emit changed();
+    return;
+  }
   restoreTransitionSurfaces();
   if (m_recording &&
       (m_views.empty() || m_recordSession.state() != RecordingSession::State::Selecting)) {
@@ -1950,15 +2262,17 @@ void Controller::fail(const QString &message) {
   }
 }
 
-void Controller::notify(const QString &title, const QString &body, const QString &imagePath) {
-  if (!m_config.notifications) {
+void Controller::notify(const QString &title, const QString &body, const QString &imagePath,
+                        const Config *settings) {
+  const auto &config = settings ? *settings : m_config;
+  if (!config.notifications) {
     return;
   }
   QDBusConnection::sessionBus().asyncCall(screenshotNotification(
       title, body, imagePath,
       title == "Upload failed"
-          ? (m_config.notificationTimeout > 0 ? m_config.notificationTimeout : 5000)
-          : m_config.notificationTimeout));
+          ? (config.notificationTimeout > 0 ? config.notificationTimeout : 5000)
+          : config.notificationTimeout));
 }
 
 QString Controller::Record(const QString &mode, const QString &format, bool systemAudioValue,
@@ -2384,6 +2698,7 @@ void Controller::acquireRecordingFrame() {
     return;
   }
   m_recordAcquiring = true;
+  updateCursorCapture();
   if (m_mode == "window") {
     m_windows->capture(m_windowId);
   } else {
@@ -2425,11 +2740,12 @@ void Controller::recordingSourceFailed(const QString &message) {
     return;
   }
   const bool quit = m_quitAfterRecording;
+  const auto completionConfig = m_config;
   m_recordSession.discard();
   m_lastRecordingError = message;
   release();
   qWarning().noquote() << message;
-  notify("Recording failed", message);
+  notify("Recording failed", message, {}, &completionConfig);
   if (quit) {
     QGuiApplication::quit();
   }

@@ -18,6 +18,40 @@ using namespace snip;
 class RecordingTest : public QObject {
   Q_OBJECT
 private slots:
+  void exactOutputNeverOverwrites() {
+    QTemporaryDir directory;
+    RecordingOptions options;
+    options.directory = directory.path();
+    options.filenameTemplate = "unused";
+    options.format = "webm";
+    options.encoder = "software";
+    options.outputFile = directory.filePath("nested/exact.webm");
+    const auto check = VideoRecorder::check(options);
+    if (!check.isEmpty()) QSKIP(qPrintable(check));
+    VideoRecorder recorder;
+    QSignalSpy started(&recorder, &VideoRecorder::started);
+    QSignalSpy saved(&recorder, &VideoRecorder::saved);
+    QSignalSpy failed(&recorder, &VideoRecorder::failed);
+    QImage frame(64, 48, QImage::Format_RGB32);
+    frame.fill(Qt::red);
+    recorder.start(1, options, frame);
+    QTRY_VERIFY(started.count() || failed.count());
+    QVERIFY(failed.isEmpty());
+    QTest::qWait(250);
+    recorder.stop();
+    QTRY_COMPARE(saved.count(), 1);
+    QCOMPARE(saved.first()[1].toString(), options.outputFile);
+    QFile file(options.outputFile);
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    const auto original = file.readAll();
+    file.close();
+    QVERIFY(!original.isEmpty());
+    recorder.start(2, options, frame);
+    QTRY_COMPARE(failed.count(), 1);
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    QCOMPARE(file.readAll(), original);
+    QCOMPARE(saved.count(), 1);
+  }
   void realEncoding_data() {
     QTest::addColumn<QString>("format");
     QTest::addColumn<QString>("codec");

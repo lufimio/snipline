@@ -267,11 +267,13 @@ void GrimCapture::nextFrame() {
     emit failed(QStringLiteral("Output exceeds the 100 megapixel capture limit."));
     return;
   }
+  QStringList arguments{"-o", output.name, "-s", QString::number(output.scale, 'g', 12),
+                        "-t", "ppm",       "-"};
+  if (includeCursor()) {
+    arguments.prepend("-c");
+  }
   run(
-      QStringLiteral("grim"),
-      // Deliberately omit grim's -c: recognition and native captures must not
-      // composite cursor pixels into the source image.
-      {"-o", output.name, "-s", QString::number(output.scale, 'g', 12), "-t", "ppm", "-"},
+      QStringLiteral("grim"), arguments,
       [this, output](QByteArray bytes, QString error) {
         if (!error.isEmpty()) {
           m_frames.clear();

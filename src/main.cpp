@@ -16,6 +16,9 @@
 #include <QDBusReply>
 #include <QDir>
 #include <QGuiApplication>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QQuickStyle>
 #include <QSocketNotifier>
 #include <QStandardPaths>
@@ -122,15 +125,49 @@ void configure(QCommandLineParser &parser, const QString &scope = {},
   if (scope.isEmpty() || scope == "upload" || acceptsImageFile) {
     parser.addOption({"file", "Use an existing file (upload) or image (qr/ocr/lens).", "path"});
   }
-  if (scope.isEmpty() || scope == "upload") {
+  if (scope.isEmpty() || scope == "upload" || scope == "capture" || scope == "record") {
     parser.addOption({"service",
                       "Upload destination: catbox, litterbox-1h/12h/24h/72h, pomf or sxcu:Name.",
                       "destination"});
   }
   if (scope.isEmpty() || supportsScreenshotTiming(scope)) {
-    parser.addOption({"live", "Select over the live desktop; acquire pixels only "
-                              "after confirmation."});
-    parser.addOption({"frozen", "Select over a frozen frame."});
+    parser.addOption({QStringList{"l", "live"}, "Select over the live desktop; acquire pixels only "
+                                                "after confirmation."});
+    parser.addOption({QStringList{"f", "frozen"}, "Select over a frozen frame."});
+  }
+  const bool actionScope = scope.isEmpty() || scope == "capture" || scope == "record" ||
+                           isRecognitionCommand(scope) || scope == "lens";
+  if (actionScope) {
+    parser.addOption({QStringList{"n", "no-ui"},
+                      "Execute immediately; show only a minimal target picker if needed."});
+    parser.addOption({"region",
+                      "Global logical rectangle: 'x,y,width,height' or 'x,y widthxheight'.",
+                      "geometry"});
+    parser.addOption({"window",
+                      "Exact window ID, capture identifier, Hyprland address, or unique app ID.",
+                      "id"});
+    parser.addOption({"monitor", "Select the compositor output by name.", "name"});
+    parser.addOption({"filename-template", "Filename template for saved captures.", "template"});
+    parser.addOption({"notifications", "Enable completion notifications for this request."});
+    parser.addOption({"no-notifications", "Disable notifications for this request."});
+  }
+  if (scope.isEmpty() || scope == "capture" || scope == "record") {
+    parser.addOption({QStringList{"c", "cursor"}, "Include the compositor cursor."});
+    parser.addOption({QStringList{"o", "output"},
+                      "Save to this exact file; never overwrite an existing file.", "path"});
+    parser.addOption(
+        {"action",
+         "Result action: capture, save, copy (screenshots), open, folder, edit or upload.",
+         "action"});
+    parser.addOption({"editor", "Editor command; no implicit shell.", "command"});
+    parser.addOption({"clipboard", "Copy saved screenshots to the clipboard."});
+    parser.addOption({"no-clipboard", "Do not copy saved screenshots."});
+  }
+  if (scope.isEmpty() || scope == "ocr") {
+    parser.addOption({"ocr-languages", "Comma-separated installed OCR languages.", "languages"});
+  }
+  if (scope.isEmpty() || scope == "lens") {
+    parser.addOption({"lens-service", "Upload destination for Lens.", "destination"});
   }
   parser.addOption({"config", "Load a JSON configuration file.", "path"});
   parser.addOption({"directory", "Set the screenshot and recording output directories.", "path"});
@@ -146,6 +183,13 @@ void configure(QCommandLineParser &parser, const QString &scope = {},
     parser.addOption({"microphone", "Enable microphone."});
     parser.addOption({"no-system-audio", "Disable system audio."});
     parser.addOption({"no-microphone", "Disable microphone."});
+    parser.addOption({"fps", "Recording frame rate (1–120).", "fps"});
+    parser.addOption({"countdown", "Recording countdown (0–30 seconds).", "seconds"});
+    parser.addOption({"max-duration", "Maximum recording duration (1–86400 seconds).", "seconds"});
+    parser.addOption({"system-audio-device", "PulseAudio system monitor source.", "source"});
+    parser.addOption({"microphone-device", "PulseAudio microphone source.", "source"});
+    parser.addOption(
+        {"audio-source", "Select an exact audio source ID (repeatable, at most 16).", "id"});
   }
 }
 
@@ -193,7 +237,7 @@ bool showCommandHelp(QStringList path) {
            "  quit                    Finalize recording and quit the resident instance\n"
            "  doctor                  Print JSON capability diagnostics; no capture\n"
            "  help [command] [child]  Show help without a graphical session\n\n"
-           "Targets: region, monitor, window. All selections require explicit confirmation.\n"
+           "Targets: region, monitor, window. --no-ui executes without a toolbar/confirmation.\n"
            "Recording controls: pause, resume, stop, discard, status.\n"
            "  pause/resume: Toggle recording between running and paused (same toggle).\n\n"
            "Options below are an overview, not valid with every command. Use\n"
@@ -246,7 +290,9 @@ bool showCommandHelp(QStringList path) {
                "  Existing images must be PNG, JPEG, WebP or GIF, at most 20 MiB.\n";
       }
     }
-    out << "  Explicitly confirm to save, recognize or start recording; Escape cancels.\n\n";
+    out << "  Normally confirm to execute; -n/--no-ui executes after selecting the target.\n"
+           "  --region/--window/--monitor preselect a target; with -n no selector is shown.\n"
+           "  Escape cancels minimal selection. Output files are never overwritten.\n\n";
   } else {
     out << "Usage: snipline " << root << (child.isEmpty() ? "" : " " + child)
         << (root == "upload" ? " --file <path>" : "")
@@ -321,6 +367,34 @@ int main(int argc, char **argv) {
   const bool uploading = command == "upload";
   const bool selecting = command == "capture" || (command == "record" && !recordControl);
   const bool control = isTopLevelControlCommand(command) || recordControl;
+  const QStringList requestFlags{"no-ui",
+                                 "cursor",
+                                 "output",
+                                 "region",
+                                 "window",
+                                 "monitor",
+                                 "action",
+                                 "editor",
+                                 "filename-template",
+                                 "clipboard",
+                                 "no-clipboard",
+                                 "notifications",
+                                 "no-notifications",
+                                 "fps",
+                                 "countdown",
+                                 "max-duration",
+                                 "system-audio-device",
+                                 "microphone-device",
+                                 "audio-source",
+                                 "ocr-languages",
+                                 "lens-service"};
+  bool advancedRequest = false;
+  for (const auto &flag : requestFlags) {
+    advancedRequest |= parser.isSet(flag);
+  }
+  advancedRequest |=
+      (selecting || recognition || lens) && (parser.isSet("directory") || parser.isSet("format") ||
+                                             (parser.isSet("service") && !uploading));
   if (!help && !parser.isSet("version")) {
     if (!QStringList{"capture", "record", "qr", "ocr", "lens", "upload", "daemon", "cancel", "quit",
                      "doctor", "recent", "forget"}
@@ -399,8 +473,9 @@ int main(int argc, char **argv) {
                           << clientTimer.elapsed() << " ms (no GUI initialization)" << Qt::endl;
     }
   });
-  if (residentActive && (parser.isSet("directory") || parser.isSet("format") ||
-                         parser.isSet("theme") || parser.isSet("config") || parser.isSet("tray"))) {
+  if (residentActive &&
+      ((!advancedRequest && (parser.isSet("directory") || parser.isSet("format"))) ||
+       parser.isSet("theme") || parser.isSet("config") || parser.isSet("tray"))) {
     return fail("An instance is running. Quit it before changing directory, "
                 "format, theme, config, or tray mode.");
   }
@@ -448,11 +523,74 @@ int main(int argc, char **argv) {
   const auto encoder = parser.value("encoder");
   const int systemAudio = booleanOverride(parser, "system-audio", "no-system-audio");
   const int microphone = booleanOverride(parser, "microphone", "no-microphone");
+  QJsonObject requestObject{{"command", command}};
+  if (!action.isEmpty()) {
+    requestObject.insert("target", action);
+  }
+  if (advancedRequest) {
+    if (parser.isSet("file")) {
+      return fail("Target/action options cannot be combined with --file.");
+    }
+    for (const auto &key :
+         {"no-ui", "cursor", "live", "frozen", "system-audio", "no-system-audio", "microphone",
+          "no-microphone", "clipboard", "no-clipboard", "notifications", "no-notifications"}) {
+      if (parser.isSet(key)) {
+        requestObject.insert(key, true);
+      }
+    }
+    for (const auto &key : {"region",
+                            "window",
+                            "monitor",
+                            "action",
+                            "directory",
+                            "format",
+                            "video-format",
+                            "codec",
+                            "encoder",
+                            "fps",
+                            "countdown",
+                            "max-duration",
+                            "editor",
+                            "filename-template",
+                            "ocr-languages",
+                            "service",
+                            "lens-service",
+                            "system-audio-device",
+                            "microphone-device",
+                            "output"}) {
+      if (!parser.isSet(key)) {
+        continue;
+      }
+      const QString value = QString(key) == "directory" || QString(key) == "output"
+                                ? QFileInfo(parser.value(key)).absoluteFilePath()
+                                : parser.value(key);
+      requestObject.insert(key, value);
+    }
+    if (parser.isSet("audio-source")) {
+      requestObject.insert("audio-source",
+                           QJsonArray::fromStringList(parser.values("audio-source")));
+    }
+    if (!residentActive) {
+      snip::ActionRequest validated;
+      if (!snip::ActionRequest::parse(requestObject, config, &validated, &configError)) {
+        return fail(configError);
+      }
+    }
+  }
+  const auto requestJson =
+      QString::fromUtf8(QJsonDocument(requestObject).toJson(QJsonDocument::Compact));
   if (residentActive) {
     if (command == "daemon") {
       return 0;
     }
     QDBusInterface remote(service, objectPath, service, bus);
+    if (advancedRequest) {
+      const QDBusReply<QString> reply = remote.call("Execute", requestJson);
+      if (!reply.isValid()) {
+        return fail(reply.error().message());
+      }
+      return reply.value().isEmpty() ? 0 : fail(reply.value());
+    }
     if (command == "recent" || command == "forget") {
       const auto reply = remote.call(command == "recent" ? "Recent" : "ClearRecent");
       if (reply.type() == QDBusMessage::ErrorMessage) {
@@ -540,14 +678,15 @@ int main(int argc, char **argv) {
     return fail("Could not start the graphical resident: " + error);
   }
 
-  QString directory = parser.value("directory");
+  QString directory = advancedRequest ? config.directory : parser.value("directory");
   if (directory.isEmpty()) {
     directory = config.directory;
   }
-  if (parser.isSet("directory")) {
+  if (parser.isSet("directory") && !advancedRequest) {
     config.recordingDirectory = QDir(directory).absolutePath();
   }
-  snip::Controller controller(QDir(directory).absolutePath(), format,
+  snip::Controller controller(QDir(directory).absolutePath(),
+                              advancedRequest ? config.format : format,
                               parser.isSet("theme") ? parser.value("theme") : config.theme);
   controller.configure(config);
   TerminationSignals terminationSignals(controller);
@@ -559,7 +698,14 @@ int main(int argc, char **argv) {
   if (parser.isSet("tray")) {
     desktop = std::make_unique<snip::DesktopIntegration>(controller);
   }
-  if (uploading || lens) {
+  if (advancedRequest) {
+    QTimer::singleShot(0, &controller, [&controller, requestJson] {
+      const auto error = controller.Execute(requestJson);
+      if (!error.isEmpty()) {
+        QTextStream(stderr) << error << '\n';
+      }
+    });
+  } else if (uploading || lens) {
     const auto service = parser.value("service");
     QTimer::singleShot(
         0, &controller,

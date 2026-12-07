@@ -25,8 +25,6 @@ Item {
     function beginSession() {
         sessionHadFrozenImage = frozenBackgroundLoader.item !== null
         optionsExpanded = false
-        captureCursorVisible = false
-        recordCursorVisible = false
         toolbarX = Qt.binding(function() { return Math.max(16, (root.width - 510) / 2) })
         toolbarBottom = 14
         if (optionsScroll.contentItem && optionsScroll.contentItem.contentY !== undefined)
@@ -197,10 +195,7 @@ Item {
         enabled: !root.editingOptions && root.selecting && !controller.busy
                  && (controller.action === "capture" || controller.action === "record")
         context: Qt.WindowShortcut
-        onActivated: {
-            if (controller.recording) root.recordCursorVisible = !root.recordCursorVisible
-            else root.captureCursorVisible = !root.captureCursorVisible
-        }
+        onActivated: controller.includeCursor = !controller.includeCursor
     }
     Shortcut {
         sequences: controller.keybindings.live
@@ -359,15 +354,16 @@ Item {
                                  outputRect.y + mouse.y / root.sy)
         }
         onExited: { if (controller) controller.clearWindowHover() }
-        onReleased: selection.end()
+        onReleased: {
+            selection.end()
+            if (controller.minimalSelection && controller.mode !== "window")
+                controller.finishMinimalSelection()
+        }
         onCanceled: selection.end()
     }
     // The control surface never uses platform-native ComboBox/CheckBox/Button styling.
     // This keeps its appearance consistent across Qt styles and compositors.
     property bool optionsExpanded: false
-    // UI-only until corresponding options are exposed by the C++ controller.
-    property bool captureCursorVisible: false
-    property bool recordCursorVisible: false
     property real toolbarX: Math.max(16, (width - 510) / 2)
     property real toolbarBottom: 14
     Rectangle {
@@ -787,7 +783,7 @@ Item {
 
     Control {
         id: toolbar
-        visible: root.selecting
+        visible: root.selecting && !controller.minimalSelection
         objectName: "multiTierToolbar"
         x: Math.max(16, Math.min(root.width - width - 16, root.toolbarX))
         y: Math.max(8, Math.min(root.height - height - 8, root.height - height - root.toolbarBottom))
@@ -913,13 +909,11 @@ Item {
                         objectName: "showCursor"
                         Layout.preferredWidth: 40
                         text: ""
-                        checked: controller.recording ? root.recordCursorVisible : root.captureCursorVisible
-                        onToggled: {
-                            if (controller.recording) root.recordCursorVisible = checked
-                            else root.captureCursorVisible = checked
-                        }
+                        checked: controller.includeCursor
+                        enabled: !controller.busy && controller.error.length === 0
+                        onToggled: controller.includeCursor = checked
                         ToolTip.visible: hovered
-                        ToolTip.text: "UI preference only — cursor capture is not connected to the backend"
+                        ToolTip.text: "Include the compositor cursor. Changing this refreshes a frozen snapshot."
                     }
                 }
                 RowLayout {

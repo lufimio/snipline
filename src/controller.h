@@ -2,6 +2,7 @@
 
 #include "audiosources.h"
 #include "capture.h"
+#include "core/actionrequest.h"
 #include "core/config.h"
 #include "core/recordingsession.h"
 #include "core/selection.h"
@@ -22,6 +23,7 @@
 #include <QSet>
 #include <QTimer>
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace snip {
@@ -42,6 +44,8 @@ class Controller final : public QObject {
   Q_PROPERTY(bool busy READ busy NOTIFY changed)
   Q_PROPERTY(QString mode READ mode NOTIFY changed)
   Q_PROPERTY(bool live READ live NOTIFY changed)
+  Q_PROPERTY(bool includeCursor READ includeCursor WRITE setIncludeCursor NOTIFY changed)
+  Q_PROPERTY(bool minimalSelection READ minimalSelection NOTIFY changed)
   Q_PROPERTY(int frameRevision READ frameRevision NOTIFY changed)
   Q_PROPERTY(bool canConfirm READ canConfirm NOTIFY changed)
   Q_PROPERTY(QVariantList windows READ windows NOTIFY changed)
@@ -106,6 +110,16 @@ public:
   QString mode() const { return m_mode; }
 
   bool live() const { return m_live; }
+
+  bool includeCursor() const {
+    return action() == "record" ? m_recordCursor : action() == "capture" && m_screenshotCursor;
+  }
+
+  void setIncludeCursor(bool include);
+
+  bool minimalSelection() const { return m_request && m_request->noUi; }
+
+  Q_INVOKABLE void finishMinimalSelection();
 
   int frameRevision() const { return m_frameRevision; }
 
@@ -251,6 +265,7 @@ public:
   Q_INVOKABLE void cancel();
   Q_INVOKABLE void hideRecordingControls();
 public slots:
+  Q_SCRIPTABLE QString Execute(const QString &json);
   Q_SCRIPTABLE QString Capture(const QString &mode);
   Q_SCRIPTABLE QString CaptureWithMode(const QString &mode, bool live);
   Q_SCRIPTABLE QString CaptureConfigured(const QString &mode, int live);
@@ -288,6 +303,16 @@ private slots:
 private:
   void showFrames(QVector<Frame> frames);
   void prepareOverlayEngine();
+  void advanceRequest();
+  void restoreRequestDefaults();
+  std::optional<ActionRequest> m_request;
+  std::optional<Config> m_requestDefaults;
+  QString m_requestDirectory, m_requestRecordDirectory, m_requestUploader;
+  QByteArray m_requestFormat;
+  bool m_requestSelectionComplete = false;
+  void updateCursorCapture();
+  bool m_screenshotCursor = false;
+  bool m_recordCursor = false;
   void warmOverlayFrames(QVector<Frame> frames);
   std::unique_ptr<QQuickView> createOverlayView(const Output &output, int index, bool trace,
                                                 QString *error);
@@ -298,10 +323,11 @@ private:
   QString showRecordingControls();
   bool validateResultAction(const QString &action, bool video);
   void openResult(const QString &path, const QString &action, const QString &editorCommand = {},
-                  const QString &uploadDestination = {});
-  QString beginUpload(const QString &path, const QString &destination, bool lens);
+                  const QString &uploadDestination = {}, const Config *settings = nullptr);
+  QString beginUpload(const QString &path, const QString &destination, bool lens,
+                      const Config *settings = nullptr);
   void notifySaved(const QString &title, const QString &body, const QString &path,
-                   const QString &editorCommand, bool image);
+                   const QString &editorCommand, bool image, const Config *settings = nullptr);
   void restartSelection(const QString &mode, bool live);
   void refreshFrozenFrames(QVector<Frame> frames);
   void restoreTransitionSurfaces();
@@ -315,7 +341,8 @@ private:
   void finishWindowPick(const QStringList &ids, const QString &message = {});
   void refreshWindowGeometry();
   void updateHoveredWindow();
-  void notify(const QString &title, const QString &body, const QString &imagePath = {});
+  void notify(const QString &title, const QString &body, const QString &imagePath = {},
+              const Config *settings = nullptr);
   void acquireRecordingFrame();
   void recordingFrame(const QImage &image);
   void stopRecordingCapture();
@@ -361,6 +388,7 @@ private:
   QString m_recordOutput, m_recordWarning, m_lastRecordingPath, m_lastRecordingError;
   QRectF m_recordRegion;
   Config m_config;
+  Config m_uploadConfig, m_recognitionConfig;
   QString m_directory, m_recordDirectory, m_error, m_mode = "region";
   QString m_windowId;
   QString m_pickMessage;

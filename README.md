@@ -189,13 +189,75 @@ selection. The arrow menu offers save/copy/open/editor/upload actions as
 applicable. Opening, editing, uploading and Lens do not also produce a redundant
 saved-file notification.
 
+### Direct actions and CLI overrides
+
+Common flags have short forms: `-n/--no-ui`, `-o/--output <file>`,
+`-l/--live`, `-f/--frozen`, and `-c/--cursor`. Other settings are long-only.
+
+```sh
+# Drag a region using only the minimal picker; execute on mouse release
+snipline capture region -n -l -c -o "$HOME/Pictures/selection.png"
+
+# No selector: coordinates are global logical pixels, including negative origins
+snipline capture -n -c --region="-1200,100,800,600" -o "$HOME/Pictures/region.webp"
+snipline capture -n --monitor DP-1 -o "$HOME/Pictures/monitor.png"
+
+# Exact isolated window: address, capture identifier, or unique app ID
+snipline capture -n --window 0x12345678 -o "$HOME/Pictures/window.png"
+
+# Hidden recording; use record pause/resume/stop/discard to control it
+snipline record -n -c --monitor DP-1 --countdown 0 --fps 60 \
+  --video-format webm --codec vp9 -o "$HOME/Videos/session.webm"
+
+# Explicit result actions: no extra upload confirmation
+snipline capture region -n --action upload --service catbox
+snipline ocr -n --region="100,100 640x480" --ocr-languages eng
+```
+
+Without `-n`, these flags preselect/configure the normal toolbar and still
+require confirmation. With `-n`, a complete region/window target or a monitor
+executes without showing a selector. An unspecified region/window shows only
+the selection overlay: drag-release or window-pick executes, Escape cancels.
+Monitor capture defaults to the first compositor output unless `--monitor`
+names one. A window value matches an exact capture ID/identifier, Hyprland
+address, or app ID; ambiguous matches fail instead of choosing another source.
+Hyprland addresses/app IDs can be inspected with `hyprctl -j clients`.
+
+`-o` is an **output file**, not a monitor. Its extension selects the image/video
+format unless explicitly overridden. Parent directories are created, but an
+existing output is never overwritten. Cursor pixels must lie inside the chosen
+region/window; frozen screenshots retain the pointer position at snapshot time.
+
+Per-request settings also include:
+
+| Settings | Flags |
+|---|---|
+| Target and timing | `--region`, `--window`, `--monitor`, `--live`, `--frozen` |
+| Saving | `--directory`, `--format`, `--filename-template`, `--clipboard`, `--no-clipboard` |
+| Completion | `--action capture\|save\|copy\|open\|folder\|edit\|upload`, `--editor`, `--notifications`, `--no-notifications` |
+| Video | `--video-format`, `--codec`, `--encoder`, `--fps`, `--countdown`, `--max-duration` |
+| Audio | `--system-audio`, `--microphone`, their `--no-…` counterparts, `--system-audio-device`, `--microphone-device`, repeatable `--audio-source` |
+| OCR and uploads | `--ocr-languages`, `--service`, `--lens-service` |
+
+Options are command-specific; use `<command> --help`. QR/OCR reject cursor
+capture; recordings reject frozen timing and copy-only output. Explicit audio
+source IDs must exist in the current source catalog; unavailable sources fail
+without substitution. Audio device/source overrides remain session-only, not
+JSON audio configuration. Target/action overrides cannot be combined with
+`--file`.
+
+Overrides are sent to the resident and restored after the action; they do not
+rewrite configuration. Commands remain asynchronous: a forwarded command's
+success means the request was accepted, not that encoding/upload has finished.
+
 Recording pause/resume commands both toggle the current pause state. Discard
 deletes the unfinished recording; finish publishes the saved recording.
 `snipline cancel` also cancels uploads and can discard an active recording.
 
 The process stays resident for clipboard ownership and notification actions.
 Further invocations forward commands to it. Restart it to change startup options,
-configuration or tray mode. Closing/hiding recording controls does not pause
+configuration, theme or tray mode. Per-request CLI options do not require a restart.
+Closing/hiding recording controls does not pause
 recording; visible controls may appear in the recorded content.
 
 Repeated selections reuse hidden per-output windows and QML trees when the
@@ -223,6 +285,12 @@ over the desktop is preferred.
 | Annotate or edit / upload | Ctrl+E / Ctrl+U |
 
 Actions are available only where applicable. Shortcuts can be overridden in JSON.
+
+Enable **Show cursor** in the toolbar (or press `Ctrl+Shift+C`) to include the
+compositor's cursor in screenshots or recordings, including isolated windows.
+It defaults off for each new selection; screenshot and recording preferences
+are separate within a selection. Changing it in frozen mode acquires a fresh
+snapshot, preserving the selected region. QR/OCR always exclude the cursor.
 See [desktop binding examples](packaging/bindings.md) for optional compositor-level
 bindings and login startup.
 
@@ -333,8 +401,6 @@ Cancellation cannot remove data already accepted remotely.
 - Real Hyprland/niri mixed-DPI, window-isolation and recording certification
   remains incomplete. Automated/offscreen tests are not proof of every desktop
   combination.
-- Cursor preference controls are currently UI-only. Cursor inclusion is not
-  implemented; QR/OCR have no cursor option.
 - Public upload availability is not guaranteed. Catbox and Litterbox have
   returned empty responses or HTTP 403/412, including `Invalid uploader`.
   Lens cannot proceed if its intermediate upload fails.

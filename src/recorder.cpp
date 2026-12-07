@@ -231,20 +231,22 @@ void VideoRecorder::tryEncoder() {
                 QString::number(m_canvas.width()), QString::number(m_canvas.height()), QString::number(m_options.fps)});
 }
 void VideoRecorder::buildPipeline() {
+  if (!m_options.outputFile.isEmpty())
+    m_options.directory = QFileInfo(m_options.outputFile).absolutePath();
   if (!QDir().mkpath(m_options.directory)) { fail("Cannot create recording directory."); return; }
   QString templateError;
   const auto stem = formatFilenameTemplate(m_options.filenameTemplate, QDateTime::currentDateTime(), &templateError);
   if (stem.isEmpty()) { fail(templateError); return; }
   for (int attempt = 0; attempt < 10000; ++attempt) {
-    const auto path = QDir(m_options.directory).filePath(stem +
-        (attempt ? QString("_%1").arg(attempt) : QString{}) + "." + m_options.format);
+    const auto path = m_options.outputFile.isEmpty() ? QDir(m_options.directory).filePath(stem +
+        (attempt ? QString("_%1").arg(attempt) : QString{}) + "." + m_options.format) : m_options.outputFile;
     QFile reservation(path);
     if (reservation.open(QIODevice::WriteOnly | QIODevice::NewOnly)) {
       reservation.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
       m_final = path;
       break;
     }
-    if (!QFile::exists(path)) { fail("Cannot reserve recording filename: " + reservation.errorString()); return; }
+    if (!m_options.outputFile.isEmpty() || !QFile::exists(path)) { fail("Cannot reserve recording filename: " + reservation.errorString()); return; }
   }
   if (m_final.isEmpty()) { fail("Cannot reserve a unique recording filename."); return; }
   QTemporaryFile temporary(QDir(m_options.directory).filePath(".snipline-record-XXXXXX"));

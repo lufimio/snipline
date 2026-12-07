@@ -29,6 +29,33 @@ class CaptureTest : public QObject {
         script("hyprctl", "printf '%s' '[{\"name\":\"test\",\"x\":0,\"y\":0,\"width\":2,\"height\":2,\"scale\":1,\"transform\":0}]'\n");
     }
 private slots:
+    void cursorInclusion_data()
+    {
+        QTest::addColumn<bool>("cursor");
+        QTest::newRow("excluded") << false;
+        QTest::newRow("included") << true;
+    }
+    void cursorInclusion()
+    {
+        QFETCH(bool, cursor);
+        validDiscovery();
+        script("grim", (cursor ? QByteArray("[ \"$1\" = '-c' ] || exit 99\nshift\n")
+                               : QByteArray("[ \"$1\" != '-c' ] || exit 99\n")) +
+               "[ \"$1\" = '-o' ] && [ \"$2\" = 'test' ] || exit 98\n"
+               "printf 'P3\\n2 2\\n255\\n255 0 0 255 0 0 255 0 0 255 0 0\\n'\n");
+        GrimCapture capture;
+        capture.setIncludeCursor(cursor);
+        QSignalSpy ready(&capture, &CaptureBackend::ready);
+        QSignalSpy failed(&capture, &CaptureBackend::failed);
+        capture.start();
+        QTRY_COMPARE(ready.count(), 1);
+        const auto frames = qvariant_cast<QVector<Frame>>(ready.last()[0]);
+        capture.captureLive({frames[0].output});
+        QTRY_COMPARE(ready.count(), 2);
+        capture.captureRecording({frames[0].output}, "test");
+        QTRY_COMPARE(ready.count(), 3);
+        QCOMPARE(failed.count(), 0);
+    }
     void directHyprlandDiscoveryIsFreshAndCancellable()
     {
         const auto runtime = qgetenv("XDG_RUNTIME_DIR");

@@ -3,11 +3,13 @@
 #include "core/outputs.h"
 #include "core/selection.h"
 #include "core/theme.h"
+#include "core/actionrequest.h"
 
 #include <QDir>
 #include <QFile>
 #include <QImageReader>
 #include <QTemporaryDir>
+#include <QJsonDocument>
 #include <QtTest>
 #include <limits>
 
@@ -16,6 +18,52 @@ using namespace snip;
 class CoreTest : public QObject {
     Q_OBJECT
 private slots:
+    void actionRequestsAreValidatedWithoutSideEffects()
+    {
+        Config defaults;
+        defaults.directory = "/unchanged";
+        ActionRequest request;
+        QString error;
+        QVERIFY(ActionRequest::parse({{"command", "capture"}, {"region", "-10,20 100x50"},
+            {"cursor", true}, {"no-ui", true}, {"format", "webp"}}, defaults, &request, &error));
+        QCOMPARE(request.region, QRectF(-10, 20, 100, 50));
+        QCOMPARE(request.target, "region");
+        QVERIFY(request.cursor);
+        QVERIFY(request.noUi);
+        QCOMPARE(request.config.format, QByteArray("webp"));
+        QCOMPARE(defaults.format, QByteArray("png"));
+        QCOMPARE(defaults.directory, QString("/unchanged"));
+        for (const auto &bad : QList<QJsonObject>{
+            {{"region", "not geometry"}}, {{"region", "0,0,0,10"}},
+            {{"target", "window"}, {"region", "0,0,10,10"}},
+            {{"window", "one"}, {"monitor", "DP-1"}},
+            {{"command", "qr"}, {"cursor", true}},
+            {{"command", "ocr"}, {"action", "upload"}},
+            {{"command", "record"}, {"frozen", true}},
+            {{"command", "capture"}, {"fps", "30"}},
+            {{"live", true}, {"frozen", true}},
+            {{"cursor", "yes"}}, {{"unknown", true}},
+            {{"command", "record"}, {"fps", "0"}},
+            {{"command", "record"}, {"countdown", "100"}},
+            {{"command", "record"}, {"action", "copy"}}}) {
+            QVERIFY2(!ActionRequest::parse(bad, defaults, &request, &error),
+                     qPrintable(QString::fromUtf8(QJsonDocument(bad).toJson())));
+            QVERIFY(!error.isEmpty());
+        }
+    }
+    void exactOutputNeverOverwrites()
+    {
+        QTemporaryDir directory;
+        QImage image(2, 2, QImage::Format_RGB32);
+        image.fill(Qt::red);
+        const auto path = directory.filePath("nested/exact.png");
+        auto result = saveImage(image, directory.path(), "png", DefaultFilenameTemplate, path);
+        QVERIFY2(result.error.isEmpty(), qPrintable(result.error));
+        QCOMPARE(result.path, path);
+        image.fill(Qt::blue);
+        QVERIFY(!saveImage(image, directory.path(), "png", DefaultFilenameTemplate, path).error.isEmpty());
+        QCOMPARE(QImage(path).pixelColor(0, 0), QColor(Qt::red));
+    }
     void mixedScale();
     void negativeAndRotated();
     void crossMonitorExports();

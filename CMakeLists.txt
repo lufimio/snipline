@@ -40,7 +40,7 @@ capture_protocol(hypr-mapping "${HYPRLAND_PROTOCOLS_DIR}/protocols/hyprland-topl
 add_library(snipline_core STATIC
     src/core/geometry.cpp src/core/selection.cpp
     src/core/theme.cpp src/core/exporter.cpp src/core/outputs.cpp src/core/windowtargets.cpp src/core/config.cpp
-    src/core/recordingsession.cpp src/core/editorcommand.cpp)
+    src/core/recordingsession.cpp src/core/editorcommand.cpp src/core/actionrequest.cpp)
 target_include_directories(snipline_core PUBLIC src)
 target_link_libraries(snipline_core PUBLIC Qt6::Core Qt6::Gui)
 target_compile_options(snipline_core PRIVATE -Wall -Wextra -Wpedantic)

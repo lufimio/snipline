@@ -56,11 +56,21 @@ private slots:
                  QVERIFY(!output.contains("default frozen"));
                  QVERIFY(!output.contains("--video-format"));
              }
-             if (arguments == QStringList{"help", "ocr", "region"}) {
+              if (arguments == QStringList{"help", "ocr", "region"}) {
                  QVERIFY(output.contains("Positional arguments:"));
                  QVERIFY(!output.contains("  --file <path>"));
                  QVERIFY(output.contains("--live"));
-             }
+              }
+              if (arguments == QStringList{"capture", "--help"}) {
+                  QVERIFY(output.contains("-n, --no-ui"));
+                  QVERIFY(output.contains("-o, --output"));
+                  QVERIFY(output.contains("-f, --frozen"));
+                  QVERIFY(output.contains("-l, --live"));
+                  QVERIFY(output.contains("-c, --cursor"));
+                  QVERIFY(output.contains("  --region"));
+                  QVERIFY(output.contains("  --window"));
+                  QVERIFY(output.contains("  --monitor"));
+              }
              QVERIFY(!output.contains("config.target"));
              QVERIFY(!output.contains("config.live"));
              QVERIFY(!output.contains("ocr.languages"));
@@ -143,6 +153,22 @@ private slots:
         QCOMPARE(run({"capture", "region"}), 1);
         QCOMPARE(run({"capture", "region", "--live"}), 1);
         QCOMPARE(run({"capture", "window", "--live"}), 1);
+        QCOMPARE(run({"capture", "-n", "-c", "-l", "--region", "0,0,100,80"}, &error), 1);
+        QVERIFY(error.contains("Capture requires the Qt Wayland platform"));
+        QCOMPARE(run({"capture", "-n", "-c", "-f", "--monitor", "DP-1"}, &error), 1);
+        QVERIFY(error.contains("Capture requires the Qt Wayland platform"));
+        QCOMPARE(run({"capture", "-n", "-l", "-f"}, &error), 1);
+        QVERIFY(error.contains("mutually exclusive"));
+        QCOMPARE(run({"capture", "--region", "bad", "-n"}, &error), 1);
+        QVERIFY(error.contains("Region must be"));
+        QCOMPARE(run({"capture", "window", "--region", "0,0,10,10"}, &error), 1);
+        QVERIFY(error.contains("conflicts"));
+        QCOMPARE(run({"qr", "-c"}, &error), 1);
+        QVERIFY(error.contains("Unknown option"));
+        QCOMPARE(run({"record", "-f"}, &error), 1);
+        QVERIFY(error.contains("Unknown option"));
+        QCOMPARE(run({"capture", "-n", "-o", configDirectory.filePath("new.png")}, &error), 1);
+        QVERIFY(error.contains("Capture requires the Qt Wayland platform"));
         QCOMPARE(run({"qr", "region"}), 1);
         QCOMPARE(run({"qr", "region", "--live"}, &error), 1);
         QVERIFY(error.contains("Wayland")); // Forwarded timing request, not rejected by parser.

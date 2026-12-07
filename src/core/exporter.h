@@ -20,6 +20,7 @@ bool validateFilenameTemplate(const QString &filenameTemplate, QString *error = 
 // Unique names and atomic replacement of our own reserved path only.
 ExportResult saveImage(const QImage &image, const QString &directory,
                        const QByteArray &format = "png",
-                       const QString &filenameTemplate = DefaultFilenameTemplate);
+                        const QString &filenameTemplate = DefaultFilenameTemplate,
+                        const QString &outputFile = {});
 
 } // namespace snip

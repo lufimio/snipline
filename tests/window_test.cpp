@@ -28,6 +28,7 @@ public:
     std::vector<std::unique_ptr<Handle>> handles;
     std::unique_ptr<QSocketNotifier> notifier;
     QList<int> captured;
+    QList<int> cursorRequests;
     bool reject = false;
     bool revokeList = false;
 
@@ -84,8 +85,9 @@ public:
                 static const struct hyprland_toplevel_export_manager_v1_interface impl{
                     .destroy = [](wl_client *, wl_resource *r) { wl_resource_destroy(r); },
                     .capture_toplevel_with_wlr_toplevel_handle =
-                        [](wl_client *client, wl_resource *, uint32_t id, int32_t, wl_resource *handleResource) {
-                        auto *handle = static_cast<Handle *>(wl_resource_get_user_data(handleResource));
+                         [](wl_client *client, wl_resource *, uint32_t id, int32_t cursor, wl_resource *handleResource) {
+                         auto *handle = static_cast<Handle *>(wl_resource_get_user_data(handleResource));
+                         handle->server->cursorRequests.append(cursor);
                         auto *frame = wl_resource_create(client, &hyprland_toplevel_export_frame_v1_interface, 2, id);
                         static const struct hyprland_toplevel_export_frame_v1_interface frameImpl{
                             .copy = [](wl_client *, wl_resource *frame, wl_resource *buffer, int32_t) {
@@ -186,11 +188,19 @@ private slots:
         QTRY_COMPARE(failed.count(), 1);
         QVERIFY(compositor.captured.isEmpty());
     }
+    void nativeHyprlandUsesExactHandle_data()
+    {
+        QTest::addColumn<bool>("cursor");
+        QTest::newRow("excluded") << false;
+        QTest::newRow("included") << true;
+    }
     void nativeHyprlandUsesExactHandle()
     {
+        QFETCH(bool, cursor);
         TestCompositor compositor(TestCompositor::Kind::Hyprland);
         compositor.connectClient();
         WaylandWindows windows;
+        windows.setIncludeCursor(cursor);
         windows.start();
         QTRY_COMPARE(windows.windows().size(), 2);
         QVERIFY(windows.unavailableReason().isEmpty());
@@ -201,6 +211,7 @@ private slots:
         windows.capture(target);
         QTRY_COMPARE(images.count(), 1);
         QCOMPARE(compositor.captured, QList<int>{1});
+        QCOMPARE(compositor.cursorRequests, QList<int>{cursor ? 1 : 0});
         QCOMPARE(qvariant_cast<QImage>(images.first()[1]).pixelColor(0, 0), QColor(Qt::green));
         QCOMPARE(failures.count(), 0);
         windows.capture(target);
@@ -234,23 +245,32 @@ private slots:
         windows.capture("anything");
         QTRY_COMPARE(failures.count(), 1);
     }
+    void extUsesStableIdentifierAndArgumentList_data()
+    {
+        nativeHyprlandUsesExactHandle_data();
+    }
     void extUsesStableIdentifierAndArgumentList()
     {
+        QFETCH(bool, cursor);
         TestCompositor compositor(TestCompositor::Kind::Ext);
         compositor.connectClient();
         WaylandWindows windows;
+        windows.setIncludeCursor(cursor);
         windows.start();
         QTRY_COMPARE(windows.windows().size(), 1);
         QTemporaryDir directory;
         QFile executable(directory.filePath("grim"));
         QVERIFY(executable.open(QIODevice::WriteOnly));
         executable.write("#!/bin/sh\n"
+                         + (cursor ? QByteArray("[ \"$1\" = '-c' ] || exit 8\nshift\n")
+                                   : QByteArray("[ \"$1\" != '-c' ] || exit 8\n")) +
                          "[ \"$1\" = '-T' ] && [ \"$2\" = 'opaque-target-1' ] && "
                          "[ \"$3\" = '-t' ] && [ \"$4\" = 'ppm' ] && [ \"$5\" = '-' ] || exit 9\n"
                          "printf 'P3\\n1 1\\n255\\n0 0 255\\n'\n");
         executable.close();
         executable.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
         const auto oldPath = qgetenv("PATH");
+        const auto restore = qScopeGuard([&] { qputenv("PATH", oldPath); });
         qputenv("PATH", directory.path().toUtf8());
         QSignalSpy images(&windows, &WindowBackend::imageReady);
         windows.capture(windows.windows().first().toMap().value("id").toString());

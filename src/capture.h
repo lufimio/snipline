@@ -14,6 +14,11 @@ class CaptureBackend : public QObject {
   Q_OBJECT
 public:
   using QObject::QObject;
+
+  void setIncludeCursor(bool include) { m_includeCursor = include; }
+
+  bool includeCursor() const { return m_includeCursor; }
+
   virtual void start() = 0;
   virtual void startLive() = 0;
   virtual void captureLive(const QVector<Output> &expected) = 0;
@@ -31,6 +36,9 @@ signals:
   void ready(QVector<snip::Frame> frames);
   void layoutVerified();
   void failed(QString message);
+
+private:
+  bool m_includeCursor = false;
 };
 
 // Initial native adapter: delegate screencopy to grim using argument lists.

@@ -156,6 +156,212 @@ class UiTest : public QObject {
         return nullptr;
     }
 private slots:
+    void directRequestsNeverShowSelectorsAndRestoreDefaults()
+    {
+        QTemporaryDir directory;
+        FakePixels pixels;
+        FakeWindows windows;
+        FakeBarrier barrier;
+        FakeRecorder recorder;
+        FakeAudio audio;
+        Controller controller(directory.path(), "png", {}, nullptr, &pixels, &windows, &barrier,
+                              nullptr, &recorder, &audio);
+        Config config;
+        config.notifications = false;
+        config.countdown = 0;
+        controller.configure(config);
+        const auto path = directory.filePath("exact.png");
+        const auto request = QJsonDocument(QJsonObject{{"command", "capture"}, {"no-ui", true},
+            {"region", "10,20,100,80"}, {"cursor", true}, {"live", true},
+            {"output", path}}).toJson(QJsonDocument::Compact);
+        QVERIFY(controller.Execute(QString::fromUtf8(request)).isEmpty());
+        QVERIFY(!selectorView());
+        QCOMPARE(pixels.acquisitions, 1);
+        QVERIFY(pixels.includeCursor());
+        pixels.finish(Qt::blue);
+        QVERIFY(QFile::exists(path));
+        QCOMPARE(QImage(path).size(), QSize(100, 80));
+        QVERIFY(!controller.busy());
+        QVERIFY(!controller.minimalSelection());
+        QVERIFY(!controller.Execute(QString::fromUtf8(request)).isEmpty());
+        QVERIFY(controller.Execute(R"({"command":"capture","target":"monitor","no-ui":true,"frozen":true,"action":"copy"})").isEmpty());
+        QVERIFY(!selectorView());
+        QVERIFY(!pixels.includeCursor());
+        QVERIFY(controller.Execute(R"({"command":"record","target":"monitor","no-ui":true,"cursor":true,"countdown":"0","fps":"24"})").isEmpty());
+        QVERIFY(!selectorView());
+        barrier.acknowledge();
+        QVERIFY(pixels.includeCursor());
+        pixels.finish(Qt::red);
+        QCOMPARE(recorder.starts, 1);
+        QCOMPARE(recorder.options.fps, 24);
+        controller.cancel();
+        QCOMPARE(controller.recordingFps(), 24); // Last encoder options are diagnostic only.
+        QVERIFY(controller.CaptureWithMode("monitor", true).isEmpty());
+        QVERIFY(selectorView());
+        QVERIFY(!controller.includeCursor());
+        controller.setAction("record");
+        QCOMPARE(controller.recordingFps(), config.recordingFps);
+        controller.cancel();
+    }
+    void minimalRegionRequestExecutesOnRelease()
+    {
+        QTemporaryDir directory;
+        FakePixels pixels;
+        FakeWindows windows;
+        FakeBarrier barrier;
+        Controller controller(directory.path(), "png", {}, nullptr, &pixels, &windows, &barrier);
+        Config config;
+        config.notifications = false;
+        controller.configure(config);
+        QVERIFY(controller.Execute(R"({"command":"capture","no-ui":true,"cursor":true,"live":true,"directory":")" +
+                                  directory.path() + R"("})").isEmpty());
+        auto *view = selectorView();
+        QVERIFY(view);
+        QVERIFY(controller.minimalSelection());
+        auto *toolbar = view->rootObject()->findChild<QQuickItem *>("multiTierToolbar");
+        QVERIFY(toolbar);
+        QVERIFY(!toolbar->isVisible());
+        QTest::mousePress(view, Qt::LeftButton, {}, {20, 20});
+        QTest::mouseMove(view, {120, 100});
+        QTest::mouseRelease(view, Qt::LeftButton, {}, {120, 100});
+        QTRY_COMPARE(barrier.starts, 1);
+        barrier.acknowledge();
+        QVERIFY(pixels.includeCursor());
+        pixels.finish(Qt::blue);
+        QTRY_COMPARE(QDir(directory.path()).entryList(QDir::Files).size(), 1);
+        QVERIFY(!selectorView());
+    }
+    void explicitWindowRequestsRemainIsolated()
+    {
+        QTemporaryDir directory;
+        FakePixels pixels;
+        FakeWindows windows;
+        FakeBarrier barrier;
+        Controller controller(directory.path(), "png", {}, nullptr, &pixels, &windows, &barrier);
+        Config config;
+        config.notifications = false;
+        controller.configure(config);
+        const auto path = directory.filePath("window.png");
+        const auto json = QJsonDocument(QJsonObject{{"command", "capture"}, {"no-ui", true},
+            {"window", "two"}, {"cursor", true}, {"live", true},
+            {"output", path}}).toJson(QJsonDocument::Compact);
+        QVERIFY(controller.Execute(QString::fromUtf8(json)).isEmpty());
+        QVERIFY(!selectorView());
+        QCOMPARE(windows.target, QString("two"));
+        QVERIFY(windows.includeCursor());
+        QCOMPARE(pixels.acquisitions, 0);
+        windows.finish("two");
+        QVERIFY(QFile::exists(path));
+        QVERIFY(controller.Execute(R"({"window":"missing","no-ui":true})").isEmpty());
+        QVERIFY(controller.error().contains("No window"));
+        QVERIFY(!controller.busy());
+        QVERIFY(!selectorView());
+    }
+    void minimalWindowRequest_data()
+    {
+        QTest::addColumn<bool>("live");
+        QTest::newRow("live") << true;
+        QTest::newRow("frozen") << false;
+    }
+    void minimalWindowRequest()
+    {
+        QFETCH(bool, live);
+        QTemporaryDir directory;
+        FakePixels pixels;
+        FakeWindows windows;
+        FakeBarrier barrier;
+        FakePicker picker;
+        Controller controller(directory.path(), "png", {}, nullptr, &pixels, &windows, &barrier, &picker);
+        Config config;
+        config.notifications = false;
+        controller.configure(config);
+        const auto request = QJsonDocument(QJsonObject{{"command", "capture"}, {"target", "window"},
+            {"no-ui", true}, {"cursor", true}, {live ? "live" : "frozen", true},
+            {"directory", directory.path()}}).toJson(QJsonDocument::Compact);
+        QVERIFY(controller.Execute(QString::fromUtf8(request)).isEmpty());
+        QVERIFY(selectorView());
+        controller.pickWindowAt(10, 10);
+        emit picker.picked({"one"});
+        if (live) {
+            QTRY_COMPARE(barrier.starts, 1);
+            barrier.acknowledge();
+        }
+        QCOMPARE(windows.target, QString("one"));
+        QVERIFY(windows.includeCursor());
+        windows.finish("one");
+        QTRY_COMPARE(QDir(directory.path()).entryList(QDir::Files).size(), 1);
+        QVERIFY(!selectorView());
+        QCOMPARE(pixels.acquisitions, 0);
+        QVERIFY(controller.Execute(QString::fromUtf8(request)).isEmpty());
+        auto *view = selectorView();
+        QVERIFY(view);
+        view->requestActivate();
+        QTest::qWait(30);
+        QTest::keyClick(view, Qt::Key_Escape);
+        QTRY_VERIFY(!selectorView());
+        QCOMPARE(QDir(directory.path()).entryList(QDir::Files).size(), 1);
+    }
+    void cursorScreenshotRouting_data()
+    {
+        QTest::addColumn<bool>("window");
+        QTest::addColumn<bool>("live");
+        QTest::newRow("live-monitor") << false << true;
+        QTest::newRow("frozen-monitor") << false << false;
+        QTest::newRow("live-window") << true << true;
+        QTest::newRow("frozen-window") << true << false;
+    }
+    void cursorScreenshotRouting()
+    {
+        QFETCH(bool, window);
+        QFETCH(bool, live);
+        QTemporaryDir directory;
+        FakePixels pixels;
+        FakeWindows windows;
+        FakeBarrier barrier;
+        Controller controller(directory.path(), "png", {}, nullptr, &pixels, &windows, &barrier);
+        Config config;
+        config.notifications = false;
+        controller.configure(config);
+        QVERIFY(controller.CaptureWithMode(window ? "window" : "monitor", live).isEmpty());
+        if (window) {
+            controller.selectWindow("one");
+            if (!live) windows.finish("one");
+        }
+        controller.setIncludeCursor(true);
+        if (!live && !window) {
+            QTRY_COMPARE(barrier.starts, 1);
+            barrier.acknowledge();
+            QVERIFY(pixels.includeCursor());
+            pixels.finish(Qt::blue);
+        }
+        if (window) {
+            if (!live) {
+                QCOMPARE(windows.captures, 2); // Cursor changes refresh an already-frozen window.
+                QVERIFY(windows.includeCursor());
+                windows.finish("one");
+            }
+        }
+        QVERIFY(controller.canConfirm());
+        controller.confirm();
+        if (live) {
+            QTRY_COMPARE(barrier.starts, 1);
+            barrier.acknowledge();
+            if (window) {
+                QVERIFY(windows.includeCursor());
+                windows.finish("one");
+            } else {
+                QVERIFY(pixels.includeCursor());
+                pixels.finish(Qt::blue);
+            }
+        }
+        QTRY_COMPARE(QDir(directory.path()).entryList(QDir::Files).size(), 1);
+        if (window) QCOMPARE(pixels.acquisitions, 0);
+        QVERIFY(controller.CaptureWithMode("monitor", true).isEmpty());
+        QVERIFY(!controller.includeCursor());
+        QVERIFY(!pixels.includeCursor());
+        QVERIFY(!windows.includeCursor());
+        controller.cancel();
+    }
     void idleWarmupBuildsHiddenUiWithoutCapturingPixels()
     {
         QTemporaryDir directory;
@@ -611,24 +817,36 @@ private slots:
         view->requestActivate();
         QTest::qWait(50);
         QVERIFY(!view->rootObject()->findChild<QObject *>("copyToClipboard"));
-        QVERIFY(!view->rootObject()->property("captureCursorVisible").toBool());
+        QVERIFY(!controller.includeCursor());
         QTest::keyClick(view, Qt::Key_C, Qt::ControlModifier | Qt::ShiftModifier);
-        QTRY_VERIFY(view->rootObject()->property("captureCursorVisible").toBool());
+        QTRY_VERIFY(controller.includeCursor());
+        QTRY_COMPARE(barrier.starts, 1);
+        barrier.acknowledge();
+        QVERIFY(pixels.includeCursor());
+        pixels.finish(Qt::red);
         QTest::keyClick(view, Qt::Key_3, Qt::ControlModifier);
         QTRY_COMPARE(controller.action(), "qr");
+        QTRY_COMPARE(barrier.starts, 2);
+        barrier.acknowledge();
+        QVERIFY(!pixels.includeCursor());
+        pixels.finish(Qt::red);
         QTest::keyClick(view, Qt::Key_C, Qt::ControlModifier | Qt::ShiftModifier);
-        QVERIFY(view->rootObject()->property("captureCursorVisible").toBool());
+        QVERIFY(!controller.includeCursor());
         QTest::keyClick(view, Qt::Key_4, Qt::ControlModifier);
         QTRY_COMPARE(controller.action(), "ocr");
         QTest::keyClick(view, Qt::Key_1, Qt::ControlModifier);
         QTRY_COMPARE(controller.action(), "capture");
+        QTRY_COMPARE(barrier.starts, 3);
+        barrier.acknowledge();
+        QVERIFY(pixels.includeCursor());
+        pixels.finish(Qt::red);
         QTest::keyClick(view, Qt::Key_L, Qt::ControlModifier);
         QTRY_VERIFY(controller.live());
         QTest::keyClick(view, Qt::Key_2, Qt::ControlModifier);
         QTRY_COMPARE(controller.action(), "record");
-        QVERIFY(!view->rootObject()->property("recordCursorVisible").toBool());
+        QVERIFY(!controller.includeCursor());
         QTest::keyClick(view, Qt::Key_C, Qt::ControlModifier | Qt::ShiftModifier);
-        QTRY_VERIFY(view->rootObject()->property("recordCursorVisible").toBool());
+        QTRY_VERIFY(controller.includeCursor());
         QTest::keyClick(view, Qt::Key_L, Qt::ControlModifier);
         QVERIFY(controller.live()); // Recording selection must remain live.
         QTest::keyClick(view, Qt::Key_1, Qt::ControlModifier);
@@ -640,7 +858,7 @@ private slots:
         QTest::keyClick(view, Qt::Key_1, Qt::ShiftModifier);
         QTRY_COMPARE(controller.mode(), "region");
         QTest::keyClick(view, Qt::Key_L, Qt::ControlModifier);
-        QTRY_COMPARE(barrier.starts, 1);
+        QTRY_COMPARE(barrier.starts, 4);
         barrier.acknowledge();
         pixels.finish(Qt::green);
         QVERIFY(!controller.live());
@@ -1478,6 +1696,8 @@ private slots:
         controller.configure(config);
         QVERIFY(controller.Record("window", "mp4", false, false).isEmpty());
         QVERIFY(controller.recording());
+        controller.setIncludeCursor(true);
+        QVERIFY(controller.includeCursor());
         controller.selectWindow("one");
         QCOMPARE(windows.captures, 0);
         QCOMPARE(recorder.starts, 0);
@@ -1487,11 +1707,15 @@ private slots:
         QCOMPARE(windows.captures, 0);
         barrier.acknowledge();
         QCOMPARE(windows.captures, 1);
+        QVERIFY(windows.includeCursor());
+        controller.setIncludeCursor(false); // Locked once confirmed.
+        QVERIFY(controller.includeCursor());
         QCOMPARE(pixels.acquisitions, 0); // Never acquire desktop pixels for a window.
         windows.finish("one");
         QCOMPARE(recorder.starts, 1);
         QCOMPARE(controller.recordingState(), QString("Recording"));
         QTRY_VERIFY(windows.captures > 1);
+        QVERIFY(windows.includeCursor());
         windows.finish("two");
         QCOMPARE(recorder.frames, 0);
         windows.finish("one");
@@ -1529,12 +1753,14 @@ private slots:
         config.notifications = false;
         controller.configure(config);
         QVERIFY(controller.Record("monitor", "webm", false, false).isEmpty());
+        controller.setIncludeCursor(true);
         QVERIFY(controller.canConfirm());
         controller.confirm();
         QVERIFY2(controller.recordingState() == "Preparing", qPrintable(controller.pickMessage()));
         QCOMPARE(pixels.acquisitions, 0);
         barrier.acknowledge();
         QCOMPARE(pixels.acquisitions, 1);
+        QVERIFY(pixels.includeCursor());
         pixels.finish(Qt::red);
         QCOMPARE(recorder.starts, 1);
         QCOMPARE(recorder.firstFrame.size(), QSize(640, 480));
@@ -1549,6 +1775,7 @@ private slots:
         QVERIFY(!controller.Record("monitor", "webm", false, false).isEmpty());
         controller.ScreenSaverActive(false);
         QVERIFY(controller.Record("monitor", "webm", false, false).isEmpty());
+        QVERIFY(!controller.includeCursor()); // New sessions default to cursor-free.
         controller.confirm();
         barrier.acknowledge();
         pixels.finish(Qt::blue);

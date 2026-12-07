@@ -19,6 +19,7 @@ struct RecordingOptions {
   bool explicitAudioInputs = false;
   QVariantList audioInputs;
   QString codec = "auto", encoder = "auto";
+  QString outputFile;
 };
 
 // Native capture remains outside the encoder. Frames are fitted to a fixed

@@ -348,7 +348,7 @@ void WaylandWindows::capture(const QString &id) {
   d->timer.start(15000);
   if (window->wlr && d->hypr) {
     d->frame = hyprland_toplevel_export_manager_v1_capture_toplevel_with_wlr_toplevel_handle(
-        d->hypr, 0, window->wlr);
+        d->hypr, includeCursor() ? 1 : 0, window->wlr);
     static const hyprland_toplevel_export_frame_v1_listener listener = {
         [](void *data, auto *, uint32_t format, uint32_t width, uint32_t height, uint32_t stride) {
           auto *s = static_cast<Private *>(data);
@@ -403,7 +403,9 @@ void WaylandWindows::capture(const QString &id) {
     process->deleteLater();
     if (token == d->epoch) d->error("Cannot start grim for isolated-window capture.");
   });
-  process->start("grim", {"-T", window->identifier, "-t", "ppm", "-"}, QIODevice::ReadOnly);
+  QStringList arguments{"-T", window->identifier, "-t", "ppm", "-"};
+  if (includeCursor()) arguments.prepend("-c");
+  process->start("grim", arguments, QIODevice::ReadOnly);
 }
 
 void WaylandWindows::cancelCapture() {

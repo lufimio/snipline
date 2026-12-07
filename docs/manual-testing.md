@@ -9,8 +9,6 @@ notification/tray host with each result.
 
 - Portal screenshot/recording fallback is not implemented.
 - Cross-monitor **screenshots** are supported; cross-monitor **recording** is not.
-- Cursor toggles are UI-only; a cursor-rendering capture backend is not implemented.
-  QR/OCR must still exclude cursor pixels.
 - Generic editor handoff does not track arbitrary edited outputs or preserve an
   original against modifications made by the editor itself.
 - Catbox/Litterbox currently reject some requests (including HTTP 403/412 and
@@ -22,6 +20,27 @@ notification/tray host with each result.
   rendering and notification behavior still require the tests below.
 
 ## Preparation
+
+- [ ] Run `capture -n -c --monitor NAME -o /new/path.png`: no selector or toolbar
+      should flash. Check actual cursor pixels. Repeat with an explicit region
+      and exact isolated window; output must never contain a substituted source.
+- [ ] Run `capture region -n`: drag-release must execute without a toolbar.
+      Run `capture window -n`: picking must execute; Escape must cancel either
+      picker without writing files or uploading.
+- [ ] Test no-UI monitor/window recordings, countdown, pause/resume/stop/discard
+      and exact output paths. Existing output files must remain unchanged.
+- [ ] Verify request-only format/path/audio/cursor/editor/uploader overrides do
+      not affect the next normal capture. Invalid/conflicting flags must not
+      capture, upload, save, or leave an active selection.
+
+- [ ] Test **Show cursor** on/off in live and frozen region/monitor/window
+      screenshots, and monitor/window recordings. Check the actual saved pixels,
+      cursor hotspot, mixed-DPI scaling, output boundaries and crop edges.
+- [ ] Changing the cursor option in frozen mode must refresh the snapshot
+      without changing the selection. Switching to QR/OCR must refresh any
+      cursor-containing frozen source and exclude the cursor.
+- [ ] Cursor settings must agree across monitor toolbars, stay fixed after
+      recording confirmation, and reset to off for the next selection.
 
 - [ ] Build the latest source and quit any older resident with `snipline quit`
       before starting the new binary. Confirm `snipline --version`.

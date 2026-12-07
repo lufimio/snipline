@@ -4,6 +4,7 @@
 #include <QDir>
 #include <QFile>
 #include <QImageWriter>
+#include <QFileInfo>
 #include <QSaveFile>
 #include <QUuid>
 
@@ -77,7 +78,8 @@ bool validateFilenameTemplate(const QString &filenameTemplate, QString *error) {
 }
 
 ExportResult saveImage(const QImage &image, const QString &directory,
-                       const QByteArray &format, const QString &filenameTemplate) {
+                       const QByteArray &format, const QString &filenameTemplate,
+                       const QString &outputFile) {
   QString templateError;
   const QString stem = formatFilenameTemplate(filenameTemplate, QDateTime::currentDateTime(), &templateError);
   if (stem.isEmpty())
@@ -90,20 +92,20 @@ ExportResult saveImage(const QImage &image, const QString &directory,
     return {{},
             QStringLiteral("No Qt image encoder for %1.")
                 .arg(QString::fromLatin1(format))};
-  if (!QDir().mkpath(directory))
+  if (!QDir().mkpath(outputFile.isEmpty() ? directory : QFileInfo(outputFile).absolutePath()))
     return {{}, QStringLiteral("Cannot create capture directory.")};
 
   QString path;
   QFile reservation;
   for (int attempt = 0; attempt < 10000; ++attempt) {
-    path = QDir(directory).filePath(
+    path = outputFile.isEmpty() ? QDir(directory).filePath(
         stem + (attempt ? QStringLiteral("_%1").arg(attempt) : QString{}) +
-        "." + QString::fromLatin1(format));
+        "." + QString::fromLatin1(format)) : QFileInfo(outputFile).absoluteFilePath();
     reservation.setFileName(path);
     if (reservation.open(QIODevice::WriteOnly | QIODevice::NewOnly))
       break;
     // Only a name collision is retryable; permission and I/O errors are not.
-    if (!QFile::exists(path) || attempt == 9999)
+    if (!outputFile.isEmpty() || !QFile::exists(path) || attempt == 9999)
       return {{},
               QStringLiteral("Cannot reserve a unique capture filename: %1")
                   .arg(reservation.errorString())};
