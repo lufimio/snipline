@@ -5,11 +5,96 @@
 #include <QDir>
 #include <QFile>
 #include <QKeySequence>
+#include <QJsonDocument>
 #include <QtTest>
 using namespace snip;
 class SettingsTest : public QObject {
   Q_OBJECT
 private slots:
+  void schemaMetadataIsOptionalAndNeverResolved() {
+    Config config;
+    QString error;
+    QVERIFY(config.load(R"({"$schema":"https://schema.invalid/not-fetched.json","clipboard":false})",
+                        {}, &error));
+    QVERIFY(!config.clipboard);
+    QVERIFY(config.load(R"({"$schema":"./config.schema.json"})", {}, &error));
+    for (const auto &bad : {R"({"$schema":null})", R"({"$schema":42})",
+                            R"({"$schema":{}})", R"({"$schema":"  "})",
+                            R"({"$schema":"local.json","typo":true})"}) {
+      QVERIFY(!config.load(bad, {}, &error));
+      QVERIFY(!config.clipboard);
+    }
+  }
+  void documentedNotificationExampleIsValid() {
+    QFile file(QFINDTESTDATA("../docs/notifications.md"));
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    const auto text = file.readAll();
+    const auto start = text.indexOf("```json\n");
+    QVERIFY(start >= 0);
+    const auto begin = start + QByteArray("```json\n").size();
+    const auto end = text.indexOf("```", begin);
+    QVERIFY(end > begin);
+    Config config;
+    QString error;
+    QVERIFY2(config.load(text.mid(begin, end - begin), {}, &error), qPrintable(error));
+    QCOMPARE(config.notification("screenshotSaved").timeout, 3000);
+    QVERIFY(!config.notification("screenshotCopied").enabled);
+    QVERIFY(config.notification("qrSucceeded").buttons.isEmpty());
+  }
+  void notificationPoliciesAreTransactionalAndKeepLegacyDefaults() {
+    Config config;
+    QString error;
+    QCOMPARE(config.notification("screenshotSaved").buttons,
+             (QStringList{"open", "folder", "edit", "upload"}));
+    QCOMPARE(config.notification("uploadProgress").timeout, 0);
+    QCOMPARE(config.notification("uploadSucceeded").buttons, QStringList{"open"});
+    QVERIFY(!config.notification("ocrSucceeded").text);
+    QVERIFY(config.load(R"({"notificationTimeout":2500,"notifications":{
+      "urgency":"low","replace":true,"content":{"path":false,"preview":false},
+      "events":{"screenshotSaved":{"buttons":["folder"],"timeout":900},
+                "uploadProgress":{"enabled":false},
+                "captureFailed":{"urgency":"critical","content":{"errorDetails":false}}}}})",
+      {}, &error));
+    const auto policy = config.notification("screenshotSaved");
+    QCOMPARE(policy.buttons, QStringList{"folder"});
+    QCOMPARE(policy.timeout, 900);
+    QCOMPARE(policy.urgency, quint8(0));
+    QVERIFY(policy.replace);
+    QVERIFY(!policy.path);
+    QVERIFY(!policy.preview);
+    QVERIFY(!config.notification("uploadProgress").enabled);
+    QCOMPARE(config.notification("qrEmpty").timeout, 2500);
+    QCOMPARE(config.notification("captureFailed").urgency, quint8(2));
+    QVERIFY(!config.notification("captureFailed").errorDetails);
+    const auto before = config.notificationSettings;
+    for (const auto &bad : QList<QByteArray>{
+      R"({"notifications":{"unknown":true}})",
+      R"({"notifications":{"events":{"unknown":{}}}})",
+      R"({"notifications":{"buttons":["open"]}})",
+      R"({"notifications":{"events":{"uploadSucceeded":{"buttons":["edit"]}}}})",
+      R"({"notifications":{"events":{"screenshotSaved":{"buttons":["lens"]}}}})",
+      R"({"notifications":{"events":{"screenshotSaved":{"buttons":["open","open"]}}}})",
+      R"({"notifications":{"events":{"uploadProgress":{"buttons":["open"]}}}})",
+      R"({"notifications":{"events":{"uploadFailed":{"timeout":0}}}})",
+      R"({"notifications":{"content":{"text":"yes"}}})",
+      R"({"notifications":{"urgency":"urgent"}})",
+      R"({"notifications":{"timeout":1.5}})"}) {
+      QVERIFY2(!config.load(bad, {}, &error), bad.constData());
+      QCOMPARE(config.notificationSettings, before);
+      QCOMPARE(config.notificationTimeout, 2500);
+    }
+    QVERIFY(config.load(R"({"notifications":false})", {}, &error));
+    QVERIFY(!config.notification("screenshotSaved").enabled);
+    QVERIFY(config.load(R"({"notifications":true})", {}, &error));
+    QVERIFY(config.notification("screenshotSaved").enabled);
+    QCOMPARE(config.notification("screenshotSaved").buttons, QStringList{"folder"});
+    QVERIFY(config.load(R"({"notifications":{"enabled":false,"events":{"qrSucceeded":{"enabled":true}}}})", {}, &error));
+    QVERIFY(!config.notification("qrSucceeded").enabled);
+    QVERIFY(config.load(R"({"notifications":true})", {}, &error));
+    QVERIFY(config.notification("qrSucceeded").enabled);
+    QVERIFY(config.load(R"({"notifications":{"timeout":0}})", {}, &error));
+    QCOMPARE(config.notification("uploadFailed").timeout, 5000);
+  }
   void uploadAndLensConfiguration() {
     Config config;
     QString error;
@@ -144,6 +229,37 @@ private slots:
     QCOMPARE(config.clipboard, defaults.clipboard);
     QCOMPARE(config.notifications, defaults.notifications);
     QCOMPARE(config.notificationTimeout, defaults.notificationTimeout);
+    QFile example(path);
+    QVERIFY(example.open(QIODevice::ReadOnly));
+    const auto exampleObject = QJsonDocument::fromJson(example.readAll()).object();
+    QFile schema(QFINDTESTDATA("../config.schema.json"));
+    QVERIFY(schema.open(QIODevice::ReadOnly));
+    const auto schemaDocument = QJsonDocument::fromJson(schema.readAll());
+    QVERIFY(schemaDocument.isObject());
+    const auto schemaObject = schemaDocument.object();
+    QCOMPARE(exampleObject["$schema"], schemaObject["$id"]);
+    const auto events = exampleObject["notifications"].toObject()["events"].toObject();
+    const auto schemaEvents = schemaObject["$defs"].toObject()["events"].toObject()["properties"].toObject();
+    auto expectedEvents = notificationEventNames();
+    expectedEvents.sort();
+    QCOMPARE(events.keys(), expectedEvents);
+    QCOMPARE(schemaEvents.keys(), expectedEvents);
+    for (const auto &event : expectedEvents) {
+      const auto actual = config.notification(event);
+      const auto expected = defaults.notification(event);
+      QCOMPARE(actual.enabled, expected.enabled);
+      QCOMPARE(actual.timeout, expected.timeout);
+      QCOMPARE(actual.urgency, expected.urgency);
+      QCOMPARE(actual.replace, expected.replace);
+      QCOMPARE(actual.buttons, expected.buttons);
+      QCOMPARE(actual.path, expected.path);
+      QCOMPARE(actual.filename, expected.filename);
+      QCOMPARE(actual.uploader, expected.uploader);
+      QCOMPARE(actual.url, expected.url);
+      QCOMPARE(actual.text, expected.text);
+      QCOMPARE(actual.preview, expected.preview);
+      QCOMPARE(actual.errorDetails, expected.errorDetails);
+    }
     QCOMPARE(config.recordingFormat, defaults.recordingFormat);
     QCOMPARE(config.recordingCodec, defaults.recordingCodec);
     QCOMPARE(config.recordingEncoder, defaults.recordingEncoder);

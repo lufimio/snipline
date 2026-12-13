@@ -1,7 +1,112 @@
 {
+  "$schema": "https://raw.githubusercontent.com/lufimio/snipline/main/config.schema.json",
   "filenameTemplate": "Snipline_{datetime:yyyy-MM-dd_HH-mm-ss-zzz}_{uuid}",
   "clipboard": true,
-  "notifications": true,
+  "notifications": {
+    "enabled": true,
+    "urgency": "normal",
+    "replace": false,
+    "content": {
+      "path": true,
+      "filename": true,
+      "uploader": true,
+      "url": true,
+      "text": false,
+      "preview": true,
+      "errorDetails": true
+    },
+    "events": {
+      "screenshotSaved": {
+        "enabled": true,
+        "buttons": [
+          "open",
+          "folder",
+          "edit",
+          "upload"
+        ]
+      },
+      "recordingSaved": {
+        "enabled": true,
+        "buttons": [
+          "open",
+          "folder",
+          "edit",
+          "upload"
+        ]
+      },
+      "recordingStopped": {
+        "enabled": true,
+        "buttons": [
+          "open",
+          "folder",
+          "edit",
+          "upload"
+        ]
+      },
+      "screenshotCopied": {
+        "enabled": true,
+        "buttons": []
+      },
+      "uploadProgress": {
+        "enabled": true,
+        "buttons": [
+          "cancel"
+        ]
+      },
+      "uploadSucceeded": {
+        "enabled": true,
+        "buttons": [
+          "open"
+        ]
+      },
+      "uploadFailed": {
+        "enabled": true,
+        "buttons": []
+      },
+      "uploadCancelled": {
+        "enabled": true,
+        "buttons": []
+      },
+      "qrSucceeded": {
+        "enabled": true,
+        "buttons": [
+          "open"
+        ]
+      },
+      "qrEmpty": {
+        "enabled": true,
+        "buttons": []
+      },
+      "qrFailed": {
+        "enabled": true,
+        "buttons": []
+      },
+      "ocrSucceeded": {
+        "enabled": true,
+        "buttons": []
+      },
+      "ocrEmpty": {
+        "enabled": true,
+        "buttons": []
+      },
+      "ocrFailed": {
+        "enabled": true,
+        "buttons": []
+      },
+      "captureFailed": {
+        "enabled": true,
+        "buttons": []
+      },
+      "recordingFailed": {
+        "enabled": true,
+        "buttons": []
+      },
+      "operationFailed": {
+        "enabled": true,
+        "buttons": []
+      }
+    }
+  },
   "notificationTimeout": 5000,
   "screenshots": {
     "directory": "~/Pictures/Snipline",

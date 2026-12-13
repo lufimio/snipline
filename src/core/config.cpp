@@ -67,6 +67,13 @@ bool Config::load(const QByteArray &json, const QString &base, QString *error) {
   }
   Config next = *this;
   auto object = doc.object();
+  // Editor metadata only: never resolve or fetch a schema while loading config.
+  if (object.contains("$schema")) {
+    if (!object["$schema"].isString() || object["$schema"].toString().trimmed().isEmpty()) {
+      return reject("$schema must be a nonempty schema reference string.");
+    }
+    object.remove("$schema");
+  }
   // Normalize the public screenshots block into the existing internal fields.
   // Legacy layouts remain readable, but duplicate definitions are ambiguous.
   if (object.contains("screenshots")) {
@@ -192,6 +199,14 @@ bool Config::load(const QByteArray &json, const QString &base, QString *error) {
   }
   for (const auto &key : {"live", "clipboard", "notifications"}) {
     if (!object.contains(key)) {
+      continue;
+    }
+    if (QString(key) == "notifications" && object[key].isObject()) {
+      if (!validateNotificationSettings(object[key].toObject(), error)) {
+        return false;
+      }
+      next.notificationSettings = object[key].toObject();
+      next.notifications = next.notificationSettings.value("enabled").toBool(true);
       continue;
     }
     if (!object[key].isBool()) {

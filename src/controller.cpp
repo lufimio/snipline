@@ -203,9 +203,20 @@ Controller::Controller(QString directory, QByteArray format, QString themePath, 
                      url.toString(QUrl::FullyEncoded) +
                      (clipboard ? "\nLink copied to the clipboard." : "\nClipboard unavailable.");
             }
-            if (m_uploadConfig.notifications) {
+            const auto options = m_uploadConfig.notification("uploadSucceeded");
+            if (!options.uploader) {
+              if (lens) {
+                body = "Image uploaded; sent to Google Lens.";
+              } else {
+                body.remove(m_upload->destinationLabel(destination) + "\n");
+              }
+            }
+            if (!options.url && !lens) {
+              body.remove(url.toString(QUrl::FullyEncoded));
+            }
+            if (options.enabled) {
               m_savedNotifications.show(lens ? "Google Lens" : "Upload complete", body,
-                                        m_uploadConfig.notificationTimeout, open);
+                                        options.timeout, open, options);
             }
           });
   m_transitionTimeout.setSingleShot(true);
@@ -307,6 +318,10 @@ Controller::Controller(QString directory, QByteArray format, QString themePath, 
     const auto postAction = m_postRecordingAction;
     const auto editorCommand = m_config.videoEditor;
     const auto uploadDestination = m_postUploadDestination;
+    const auto event =
+        m_recordWarning.isEmpty() ? QString("recordingSaved") : QString("recordingStopped");
+    const auto options = m_config.notification(event);
+    const auto notificationBody = options.errorDetails ? body : "Saved to " + path;
     auto completionConfig = m_config;
     completionConfig.uploadDestination = m_upload->destination();
     release();
@@ -314,7 +329,8 @@ Controller::Controller(QString directory, QByteArray format, QString themePath, 
     openResult(path, postAction, editorCommand, uploadDestination, &completionConfig);
     qInfo().noquote() << body;
     if (shouldNotifySaved(postAction)) {
-      notifySaved("Recording saved", body, path, editorCommand, false, &completionConfig);
+      notifySaved("Recording saved", notificationBody, path, editorCommand, false,
+                  &completionConfig, event);
     }
     if (quit) {
       QGuiApplication::quit();
@@ -1735,9 +1751,12 @@ void Controller::openResult(const QString &path, const QString &action,
 }
 
 void Controller::notifySaved(const QString &title, const QString &body, const QString &path,
-                             const QString &editorCommand, bool image, const Config *settings) {
+                             const QString &editorCommand, bool image, const Config *settings,
+                             const QString &event) {
   const auto &config = settings ? *settings : m_config;
-  if (!config.notifications) {
+  const auto options =
+      config.notification(event.isEmpty() ? (image ? "screenshotSaved" : "recordingSaved") : event);
+  if (!options.enabled) {
     return;
   }
   const bool transferable = !m_sessionLocked && m_upload->available() && !m_upload->busy();
@@ -1746,11 +1765,16 @@ void Controller::notifySaved(const QString &title, const QString &body, const QS
                                                                   : m_upload->destination())
                           : QString{};
   QString details = body;
-  if (!upload.isEmpty()) {
+  const auto visiblePath = options.path ? (options.filename ? path : QFileInfo(path).absolutePath())
+                           : options.filename ? QFileInfo(path).fileName()
+                                              : QString("file");
+  details.replace(path, visiblePath);
+  if (!upload.isEmpty() && options.uploader) {
     details += "\nUpload: " + m_upload->destinationLabel(upload);
   }
-  m_savedNotifications.showSaved(title, details, config.notificationTimeout, path,
-                                 m_sessionLocked ? QString{} : editorCommand, image, upload);
+  m_savedNotifications.showSaved(title, details, options.timeout, path,
+                                 m_sessionLocked ? QString{} : editorCommand, image, upload,
+                                 options);
 }
 
 void Controller::confirm() {
@@ -1928,9 +1952,9 @@ void Controller::setLensDestination(const QString &destination) {
 
 QString Controller::beginUpload(const QString &path, const QString &destination, bool lens,
                                 const Config *settings) {
-  const auto reject = [this](const QString &error) {
+  const auto reject = [this, settings](const QString &error) {
     if (!m_sessionLocked) {
-      notify("Upload unavailable", error);
+      notify("Upload unavailable", error, {}, settings);
     }
     return error;
   };
@@ -1950,10 +1974,13 @@ QString Controller::beginUpload(const QString &path, const QString &destination,
   if (!m_upload->start(path, destination, lens, m_uploadConfig.uploadTimeout * 1000)) {
     return m_upload->error();
   }
-  if (m_uploadConfig.notifications) {
-    m_savedNotifications.showProgress(lens ? "Uploading for Google Lens" : "Uploading",
-                                      QFileInfo(path).fileName() + "\n" + m_upload->status(),
-                                      m_uploadToken);
+  const auto options = m_uploadConfig.notification("uploadProgress");
+  if (options.enabled) {
+    m_savedNotifications.showProgress(
+        lens ? "Uploading for Google Lens" : "Uploading",
+        (options.filename ? QFileInfo(path).fileName() + "\n" : QString{}) +
+            (options.uploader ? m_upload->status() : QString("Upload in progress.")),
+        m_uploadToken, options);
   }
   return {};
 }
@@ -2044,12 +2071,19 @@ void Controller::recognitionFinished(bool success) {
   const QString title = ocr ? "Text recognition" : "QR / barcodes";
   QString body;
   QUrl url;
+  QString resultText;
+  bool copiedResult = true;
   if (!success) {
     body = m_recognition.error();
   } else if (ocr) {
-    body = m_recognition.text().trimmed().isEmpty() ? "No text found. Clipboard unchanged."
-           : copyRecognition()                      ? "Recognized text copied to the clipboard."
-                                                    : "Could not copy recognized text.";
+    resultText = m_recognition.text().trimmed();
+    if (resultText.isEmpty()) {
+      body = "No text found. Clipboard unchanged.";
+    } else {
+      copiedResult = copyRecognition();
+      body = copiedResult ? "Recognized text copied to the clipboard."
+                          : "Could not copy recognized text.";
+    }
   } else {
     const auto codes = m_recognition.codes();
     if (codes.isEmpty()) {
@@ -2065,6 +2099,8 @@ void Controller::recognitionFinished(bool success) {
         }
       }
       const bool copied = copyRecognition(index);
+      copiedResult = copied;
+      resultText = codes[index].toMap().value("text").toString();
       body = copied ? (url.isEmpty() ? "Code payload copied to the clipboard."
                                      : "Link copied to the clipboard.")
                     : "Could not copy the code payload.";
@@ -2075,8 +2111,19 @@ void Controller::recognitionFinished(bool success) {
       }
     }
   }
-  if (m_recognitionConfig.notifications) {
-    m_recognitionNotifications.show(title, body, m_recognitionConfig.notificationTimeout, url);
+  const auto event =
+      (ocr ? QString("ocr") : QString("qr")) + (!success || !copiedResult ? "Failed"
+                                                : resultText.isEmpty()    ? "Empty"
+                                                                          : "Succeeded");
+  const auto options = m_recognitionConfig.notification(event);
+  if (!success && !options.errorDetails) {
+    body = "Recognition failed.";
+  }
+  if (options.text && !resultText.isEmpty() && (url.isEmpty() || options.url)) {
+    body += "\n" + resultText.left(2048);
+  }
+  if (options.enabled) {
+    m_recognitionNotifications.show(title, body, options.timeout, url, options);
   }
 }
 
@@ -2265,14 +2312,21 @@ void Controller::fail(const QString &message) {
 void Controller::notify(const QString &title, const QString &body, const QString &imagePath,
                         const Config *settings) {
   const auto &config = settings ? *settings : m_config;
-  if (!config.notifications) {
+  const auto event = title == "Screenshot copied" ? QString("screenshotCopied")
+                     : (title == "Upload failed" || title == "Upload unavailable")
+                         ? QString("uploadFailed")
+                     : title == "Upload cancelled" ? QString("uploadCancelled")
+                     : title == "Capture failed"   ? QString("captureFailed")
+                     : title == "Recording failed" ? QString("recordingFailed")
+                                                   : QString("operationFailed");
+  const auto options = config.notification(event);
+  if (!options.enabled) {
     return;
   }
-  QDBusConnection::sessionBus().asyncCall(screenshotNotification(
-      title, body, imagePath,
-      title == "Upload failed"
-          ? (config.notificationTimeout > 0 ? config.notificationTimeout : 5000)
-          : config.notificationTimeout));
+  const bool error = event.endsWith("Failed");
+  m_savedNotifications.showSaved(
+      title, error && !options.errorDetails ? QString("Operation failed.") : body, options.timeout,
+      imagePath, {}, !imagePath.isEmpty(), {}, options);
 }
 
 QString Controller::Record(const QString &mode, const QString &format, bool systemAudioValue,

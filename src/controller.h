@@ -327,7 +327,8 @@ private:
   QString beginUpload(const QString &path, const QString &destination, bool lens,
                       const Config *settings = nullptr);
   void notifySaved(const QString &title, const QString &body, const QString &path,
-                   const QString &editorCommand, bool image, const Config *settings = nullptr);
+                   const QString &editorCommand, bool image, const Config *settings = nullptr,
+                   const QString &event = {});
   void restartSelection(const QString &mode, bool live);
   void refreshFrozenFrames(QVector<Frame> frames);
   void restoreTransitionSurfaces();

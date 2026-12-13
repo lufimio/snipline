@@ -1,7 +1,9 @@
 #pragma once
+#include "core/notificationconfig.h"
 #include <QDBusMessage>
 #include <QMap>
 #include <QObject>
+#include <QQueue>
 #include <QSet>
 #include <QString>
 #include <QUrl>
@@ -9,17 +11,21 @@
 namespace snip {
 QDBusMessage screenshotNotification(const QString &title, const QString &body,
                                     const QString &imagePath, int timeout,
-                                    const QStringList &actions = {});
+                                    const QStringList &actions = {}, quint8 urgency = 255,
+                                    uint replaces = 0);
 
 // Retain URLs per notification, independently of the current recognition result.
 class NotificationActions final : public QObject {
   Q_OBJECT
 public:
   explicit NotificationActions(QObject *parent = nullptr);
-  void show(const QString &title, const QString &body, int timeout, const QUrl &url = {});
+  void show(const QString &title, const QString &body, int timeout, const QUrl &url = {},
+            const NotificationOptions &options = {});
   void showSaved(const QString &title, const QString &body, int timeout, const QString &filename,
-                 const QString &command, bool image, const QString &upload = {});
-  void showProgress(const QString &title, const QString &body, quint64 token);
+                 const QString &command, bool image, const QString &upload = {},
+                 const NotificationOptions &options = {});
+  void showProgress(const QString &title, const QString &body, quint64 token,
+                    const NotificationOptions &options = {});
   void closeProgress(quint64 token);
   void invalidate();
 signals:
@@ -34,6 +40,9 @@ private slots:
 
 private:
   QMap<uint, QUrl> m_urls;
+  QMap<uint, QSet<QString>> m_allowed;
+  QMap<QString, uint> m_replacements;
+  QSet<QString> m_inFlight;
 
   struct SavedAction {
     QString filename, command, upload;
@@ -42,7 +51,18 @@ private:
   QMap<uint, SavedAction> m_saved;
   QMap<uint, quint64> m_progress;
   QSet<quint64> m_activeProgress;
-  void send(const QDBusMessage &message, const QUrl &url, const SavedAction &saved = {});
+
+  struct Pending {
+    QDBusMessage message;
+    QUrl url;
+    SavedAction saved;
+    NotificationOptions options;
+    quint64 token = 0;
+  };
+
+  QMap<QString, QQueue<Pending>> m_pending;
+  void send(QDBusMessage message, const QUrl &url, const SavedAction &saved = {},
+            const NotificationOptions &options = {}, quint64 token = 0);
   quint64 m_epoch = 0;
 };
 } // namespace snip

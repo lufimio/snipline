@@ -1,0 +1,268 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/lufimio/snipline/main/config.schema.json",
+  "title": "Snipline configuration",
+  "description": "Editor validation and completion for Snipline config.json. Snipline additionally validates Qt key sequences, editor commands, and filename-template syntax at runtime.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "$ref": "#/$defs/nonemptyString",
+      "description": "Editor-only schema reference. Snipline never fetches this URL."
+    },
+    "filenameTemplate": {
+      "$ref": "#/$defs/nonemptyString",
+      "default": "Snipline_{datetime:yyyy-MM-dd_HH-mm-ss-zzz}_{uuid}",
+      "description": "Safe filename template; Snipline validates placeholders and expanded filenames."
+    },
+    "clipboard": { "type": "boolean", "default": true },
+    "notifications": {
+      "description": "Master boolean, or notification defaults and per-event overrides.",
+      "oneOf": [
+        { "type": "boolean" },
+        { "$ref": "#/$defs/notifications" }
+      ],
+      "default": true
+    },
+    "notificationTimeout": {
+      "type": "integer", "minimum": 0, "maximum": 60000, "default": 5000,
+      "description": "Fallback timeout in milliseconds. Upload progress defaults to persistent; upload failures remain finite."
+    },
+    "screenshots": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "directory": { "$ref": "#/$defs/nonemptyString", "default": "~/Pictures/Snipline" },
+        "editor": { "$ref": "#/$defs/editor" },
+        "target": { "$ref": "#/$defs/target" },
+        "live": { "type": "boolean", "default": true },
+        "format": { "$ref": "#/$defs/imageFormat" }
+      }
+    },
+    "recording": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "directory": { "$ref": "#/$defs/nonemptyString", "default": "~/Videos/Snipline" },
+        "editor": { "$ref": "#/$defs/editor" },
+        "format": { "enum": ["mp4", "webm", "gif"], "default": "mp4" },
+        "codec": { "enum": ["auto", "h264", "h265", "vp8", "vp9", "av1"], "default": "auto" },
+        "encoder": { "enum": ["software", "auto", "vaapi", "nvenc", "qsv"], "default": "auto" },
+        "fps": { "type": "integer", "minimum": 1, "maximum": 120, "default": 30 },
+        "countdown": { "type": "integer", "minimum": 0, "maximum": 30, "default": 3 },
+        "maxDuration": { "type": "integer", "minimum": 1, "maximum": 86400, "default": 3600 }
+      },
+      "allOf": [
+        {
+          "if": { "required": ["format"], "properties": { "format": { "const": "webm" } } },
+          "then": { "properties": { "codec": { "enum": ["auto", "vp8", "vp9", "av1"] } } }
+        },
+        {
+          "if": { "required": ["format"], "properties": { "format": { "const": "gif" } } },
+          "then": { "properties": {
+            "codec": { "enum": ["auto", "vp8"] },
+            "encoder": { "enum": ["auto", "software"] }
+          } }
+        },
+        {
+          "if": { "properties": { "format": { "const": "mp4" } } },
+          "then": { "properties": { "codec": { "enum": ["auto", "h264", "h265", "av1"] } } }
+        }
+      ]
+    },
+    "ocr": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "languages": {
+          "type": "array", "minItems": 1, "maxItems": 32, "default": ["eng"],
+          "items": { "type": "string", "maxLength": 128,
+            "pattern": "^[A-Za-z0-9_]+(?:/[A-Za-z0-9_]+)*$", "not": { "const": "osd" } }
+        }
+      }
+    },
+    "uploaders": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "default": { "$ref": "#/$defs/destination", "default": "catbox" },
+        "timeout": { "type": "integer", "minimum": 5, "maximum": 3600, "default": 180 },
+        "custom": { "type": "array", "maxItems": 32, "default": [],
+          "items": { "$ref": "#/$defs/nonemptyString" },
+          "description": "Local .sxcu file paths; reading configuration never uploads." }
+      }
+    },
+    "lens": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "destination": { "$ref": "#/$defs/destination", "default": "litterbox-1h" }
+      }
+    },
+    "keybindings": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "confirm": { "$ref": "#/$defs/keySequences" },
+        "cancel": { "$ref": "#/$defs/keySequences" },
+        "live": { "$ref": "#/$defs/keySequences" },
+        "cursor": { "$ref": "#/$defs/keySequences" },
+        "save": { "$ref": "#/$defs/keySequences" },
+        "copy": { "$ref": "#/$defs/keySequences" },
+        "open": { "$ref": "#/$defs/keySequences" },
+        "folder": { "$ref": "#/$defs/keySequences" },
+        "edit": { "$ref": "#/$defs/keySequences" },
+        "upload": { "$ref": "#/$defs/keySequences" },
+        "capture": { "$ref": "#/$defs/keySequences" },
+        "record": { "$ref": "#/$defs/keySequences" },
+        "qr": { "$ref": "#/$defs/keySequences" },
+        "ocr": { "$ref": "#/$defs/keySequences" },
+        "lens": { "$ref": "#/$defs/keySequences" },
+        "region": { "$ref": "#/$defs/keySequences" },
+        "monitor": { "$ref": "#/$defs/keySequences" },
+        "window": { "$ref": "#/$defs/keySequences" }
+      },
+      "description": "Arrays of single-step portable Qt key sequences. Empty arrays disable a shortcut. Snipline checks syntax and cross-action duplicates."
+    },
+    "theme": { "$ref": "#/$defs/nonemptyString", "description": "Local JSON theme path." },
+    "directory": {
+      "deprecated": true,
+      "description": "Legacy directory layout. Prefer screenshots.directory and recording.directory.",
+      "oneOf": [
+        { "$ref": "#/$defs/nonemptyString" },
+        { "type": "object", "additionalProperties": false, "properties": {
+          "screenshots": { "$ref": "#/$defs/nonemptyString" },
+          "recordings": { "$ref": "#/$defs/nonemptyString" }
+        } }
+      ]
+    },
+    "format": { "$ref": "#/$defs/imageFormat", "deprecated": true },
+    "target": { "$ref": "#/$defs/target", "deprecated": true },
+    "live": { "type": "boolean", "deprecated": true }
+  },
+  "allOf": [
+    { "not": { "required": ["format", "screenshots"],
+      "properties": { "screenshots": { "required": ["format"] } } } },
+    { "not": { "required": ["target", "screenshots"],
+      "properties": { "screenshots": { "required": ["target"] } } } },
+    { "not": { "required": ["live", "screenshots"],
+      "properties": { "screenshots": { "required": ["live"] } } } },
+    {
+      "if": { "required": ["screenshots"], "properties": { "screenshots": { "required": ["directory"] } } },
+      "then": { "properties": { "directory": {
+        "type": "object", "not": { "required": ["screenshots"] }
+      } } }
+    },
+    {
+      "if": { "required": ["recording"], "properties": { "recording": { "required": ["directory"] } } },
+      "then": { "properties": { "directory": {
+        "not": { "type": "object", "required": ["recordings"] }
+      } } }
+    }
+  ],
+  "$defs": {
+    "nonemptyString": { "type": "string", "minLength": 1, "pattern": "\\S" },
+    "editor": {
+      "type": "string", "default": "",
+      "description": "Editor command with optional {} filename substitution; no implicit shell. Empty disables editor handoff."
+    },
+    "target": { "enum": ["region", "monitor", "window"], "default": "region" },
+    "imageFormat": { "enum": ["png", "jpeg", "webp"], "default": "png" },
+    "destination": {
+      "allOf": [{ "$ref": "#/$defs/nonemptyString" }],
+      "maxLength": 160, "pattern": "^[^\\u0000-\\u001f\\u007f]*$",
+      "description": "Built-in destination or an imported custom uploader name."
+    },
+    "keySequences": { "type": "array", "uniqueItems": true,
+      "items": { "$ref": "#/$defs/nonemptyString" } },
+    "content": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "path": { "type": "boolean", "default": true, "description": "Directory component in saved-file notifications." },
+        "filename": { "type": "boolean", "default": true },
+        "uploader": { "type": "boolean", "default": true },
+        "url": { "type": "boolean", "default": true },
+        "text": { "type": "boolean", "default": false, "description": "Include at most 2048 characters of recognized text; may disclose sensitive content." },
+        "preview": { "type": "boolean", "default": true, "description": "Screenshot preview; passes its file URI to the notification server." },
+        "errorDetails": { "type": "boolean", "default": true }
+      }
+    },
+    "presentation": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean", "default": true },
+        "timeout": { "type": "integer", "minimum": -1, "maximum": 600000,
+          "description": "Milliseconds; -1 requests the server default, 0 requests persistence. Upload failures require a positive event timeout." },
+        "urgency": { "enum": ["low", "normal", "critical"], "default": "normal" },
+        "replace": { "type": "boolean", "default": false },
+        "content": { "$ref": "#/$defs/content" }
+      }
+    },
+    "event": {
+      "$ref": "#/$defs/presentation",
+      "properties": {
+        "buttons": { "type": "array", "uniqueItems": true,
+          "items": { "enum": ["open", "folder", "edit", "upload", "cancel"] },
+          "description": "Enabled buttons; unavailable actions are still omitted. Empty disables all buttons." }
+      },
+      "unevaluatedProperties": false
+    },
+    "savedEvent": {
+      "allOf": [
+        { "$ref": "#/$defs/event" },
+        { "properties": { "buttons": { "items": { "enum": ["open", "folder", "edit", "upload"] } } } }
+      ]
+    },
+    "openEvent": {
+      "allOf": [
+        { "$ref": "#/$defs/event" },
+        { "properties": { "buttons": { "items": { "const": "open" } } } }
+      ]
+    },
+    "plainEvent": {
+      "allOf": [
+        { "$ref": "#/$defs/event" },
+        { "properties": { "buttons": { "maxItems": 0 } } }
+      ]
+    },
+    "events": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "screenshotSaved": { "$ref": "#/$defs/savedEvent", "description": "Screenshot saved; direct post-actions still suppress redundant saved notices." },
+        "recordingSaved": { "$ref": "#/$defs/savedEvent" },
+        "recordingStopped": { "$ref": "#/$defs/savedEvent", "description": "Usable recording saved after an unexpected stop, instead of recordingSaved." },
+        "screenshotCopied": { "$ref": "#/$defs/plainEvent" },
+        "uploadProgress": {
+          "allOf": [
+            { "$ref": "#/$defs/event" },
+            { "properties": { "buttons": { "items": { "const": "cancel" } } } }
+          ]
+        },
+        "uploadSucceeded": { "$ref": "#/$defs/openEvent", "description": "Upload/Lens completion offers Open only; never Lens or editor buttons." },
+        "uploadFailed": {
+          "allOf": [
+            { "$ref": "#/$defs/plainEvent" },
+            { "properties": { "timeout": { "minimum": 1 } } }
+          ]
+        },
+        "uploadCancelled": { "$ref": "#/$defs/plainEvent" },
+        "qrSucceeded": { "$ref": "#/$defs/openEvent", "description": "Open is applicable only to HTTP(S) results; never opens automatically." },
+        "qrEmpty": { "$ref": "#/$defs/plainEvent" },
+        "qrFailed": { "$ref": "#/$defs/plainEvent" },
+        "ocrSucceeded": { "$ref": "#/$defs/plainEvent" },
+        "ocrEmpty": { "$ref": "#/$defs/plainEvent" },
+        "ocrFailed": { "$ref": "#/$defs/plainEvent" },
+        "captureFailed": { "$ref": "#/$defs/plainEvent" },
+        "recordingFailed": { "$ref": "#/$defs/plainEvent" },
+        "operationFailed": { "$ref": "#/$defs/plainEvent" }
+      }
+    },
+    "notifications": {
+      "$ref": "#/$defs/presentation",
+      "properties": { "events": { "$ref": "#/$defs/events" } },
+      "unevaluatedProperties": false
+    }
+  }
+}

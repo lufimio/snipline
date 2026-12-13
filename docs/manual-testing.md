@@ -21,6 +21,15 @@ notification/tray host with each result.
 
 ## Preparation
 
+- [ ] Test notification event enablement, per-type button lists, timeouts,
+      urgency and replacement with the target notification server. Some servers
+      may ignore hints; record the server/version.
+- [ ] Disable path/filename/uploader/URL/preview content and verify notification
+      bodies/icons. Enable recognized text only with nonsensitive fixtures.
+- [ ] Verify disabled notification buttons cannot launch actions, and that
+      upload completion remains Open-only with no Lens button. Config loading
+      must not start uploads; disabling QR/OCR notices must not prevent copying.
+
 - [ ] Run `capture -n -c --monitor NAME -o /new/path.png`: no selector or toolbar
       should flash. Check actual cursor pixels. Repeat with an explicit region
       and exact isolated window; output must never contain a substituted source.

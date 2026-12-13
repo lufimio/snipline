@@ -1,5 +1,6 @@
 #pragma once
 #include "exporter.h"
+#include "notificationconfig.h"
 #include <QVariantMap>
 
 namespace snip {
@@ -10,6 +11,12 @@ struct Config {
   QString target = "region";
   bool live = true, clipboard = true, notifications = true;
   int notificationTimeout = 5000;
+  QJsonObject notificationSettings;
+
+  NotificationOptions notification(const QString &event) const {
+    return notificationOptions(notificationSettings, event, notifications, notificationTimeout);
+  }
+
   QVariantMap keybindings{{"confirm", QStringList{"Return", "Enter", "Space"}},
                           {"cancel", QStringList{"Escape"}},
                           {"live", QStringList{"Ctrl+L"}},

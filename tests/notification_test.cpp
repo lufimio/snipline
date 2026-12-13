@@ -1,6 +1,13 @@
 #include "notification.h"
+#include "controller.h"
 #include <QDBusConnection>
 #include <QSignalSpy>
+#include <QTemporaryDir>
+#include <QGuiApplication>
+#include <QScreen>
+#include <QClipboard>
+#include <ZXing/MultiFormatWriter.h>
+#include <ZXing/BitMatrix.h>
 #include <QtTest>
 
 class FakeNotifications : public QObject {
@@ -11,13 +18,21 @@ public:
   QList<QStringList> actions;
   QStringList bodies;
   QList<uint> closed;
+  QList<uint> replacements, ids;
+  QList<int> timeouts;
+  QList<QVariantMap> hints;
 public slots:
 
-  uint Notify(const QString &, uint, const QString &, const QString &, const QString &body,
-              const QStringList &buttons, const QVariantMap &, int) {
+  uint Notify(const QString &, uint replaces, const QString &, const QString &, const QString &body,
+              const QStringList &buttons, const QVariantMap &metadata, int timeout) {
     actions.append(buttons);
     bodies.append(body);
-    return next++;
+    replacements.append(replaces);
+    timeouts.append(timeout);
+    hints.append(metadata);
+    const uint id = replaces ? replaces : next++;
+    ids.append(id);
+    return id;
   }
 
   void CloseNotification(uint id) {
@@ -33,6 +48,171 @@ signals:
 class NotificationTest : public QObject {
   Q_OBJECT
 private slots:
+  void controllerAppliesEventAndContentPolicies() {
+    class Pixels : public snip::CaptureBackend {
+    public:
+      snip::Output output{QGuiApplication::primaryScreen()->name(), {0, 0, 2, 2}, 1};
+      QImage supplied;
+      bool requiresWayland() const override { return false; }
+      void startLive() override { emit ready({{output, {}}}); }
+      void start() override {
+        QImage image(2, 2, QImage::Format_RGB32);
+        image.fill(Qt::red);
+        emit ready({{output, supplied.isNull() ? image : supplied}});
+      }
+      void captureLive(const QVector<snip::Output> &) override { start(); }
+      void verifyLayout(const QVector<snip::Output> &) override { emit layoutVerified(); }
+      void cancel() override {}
+    };
+    auto bus = QDBusConnection::sessionBus();
+    FakeNotifications server;
+    QVERIFY(bus.registerObject("/org/freedesktop/Notifications", &server,
+        QDBusConnection::ExportAllSlots | QDBusConnection::ExportAllSignals));
+    QVERIFY(bus.registerService("org.freedesktop.Notifications"));
+    const auto cleanup = qScopeGuard([&] {
+      bus.unregisterService("org.freedesktop.Notifications");
+      bus.unregisterObject("/org/freedesktop/Notifications");
+    });
+    QTemporaryDir directory;
+    Pixels pixels;
+    snip::Uploader uploader(nullptr, directory.path());
+    snip::Controller controller(directory.path(), "png", {}, nullptr, &pixels, nullptr,
+                                nullptr, nullptr, nullptr, nullptr, &uploader);
+    snip::Config config;
+    QString error;
+    QVERIFY(config.load(R"({"notifications":{"events":{
+      "screenshotSaved":{"buttons":["folder"],"timeout":1300,"urgency":"low",
+        "content":{"path":false,"filename":false,"uploader":false,"preview":false}},
+      "screenshotCopied":{"enabled":false},
+      "uploadFailed":{"enabled":false},
+      "uploadSucceeded":{"buttons":[],"content":{"url":false,"uploader":false}},
+      "qrSucceeded":{"buttons":[],"content":{"text":true,"url":false}},
+      "qrEmpty":{"enabled":false},
+      "captureFailed":{"timeout":1400,"content":{"errorDetails":false}}
+    }}})", {}, &error));
+    controller.configure(config);
+    QVERIFY(controller.Execute(R"({"no-ui":true,"target":"monitor","frozen":true})").isEmpty());
+    QTRY_COMPARE(server.actions.size(), 1);
+    QCOMPARE(server.actions.first(), (QStringList{"folder", "Open Folder"}));
+    QCOMPARE(server.timeouts.first(), 1300);
+    QCOMPARE(server.hints.first()["urgency"].toUInt(), 0u);
+    QVERIFY(!server.hints.first().contains("image-path"));
+    QVERIFY(!server.bodies.first().contains(directory.path()));
+    QVERIFY(!server.bodies.first().contains(".png"));
+    QVERIFY(!server.bodies.first().contains("Catbox"));
+    QVERIFY(controller.Execute(R"({"no-ui":true,"target":"monitor","frozen":true,"action":"copy"})").isEmpty());
+    QTest::qWait(30);
+    QCOMPARE(server.actions.size(), 1);
+    emit pixels.failed("Sensitive /private/path and details");
+    QTRY_COMPARE(server.actions.size(), 2);
+    QCOMPARE(server.bodies.last(), QString("Operation failed."));
+    QCOMPARE(server.timeouts.last(), 1400);
+    // Missing input never reaches the network; it just initializes the upload's policy snapshot.
+    QVERIFY(!controller.Upload(directory.filePath("missing.png"), "catbox").isEmpty());
+    QTest::qWait(30);
+    QCOMPARE(server.actions.size(), 2);
+    emit uploader.completed(QUrl("https://example.com/private"), {}, "catbox", false);
+    QTRY_COMPARE(server.actions.size(), 3);
+    QVERIFY(server.actions.last().isEmpty());
+    QVERIFY(!server.bodies.last().contains("example.com"));
+    QVERIFY(!server.bodies.last().contains("Catbox"));
+    auto *recognition = static_cast<snip::Recognition *>(controller.recognition());
+    QSignalSpy recognized(recognition, &snip::Recognition::finished);
+    QVERIFY(controller.Execute(R"({"command":"qr","no-ui":true,"target":"monitor","frozen":true})").isEmpty());
+    QTRY_COMPARE_WITH_TIMEOUT(recognized.size(), 1, 10000);
+    QTest::qWait(30);
+    QCOMPARE(server.actions.size(), 3); // No-code event is independently disabled.
+    const auto bits = ZXing::MultiFormatWriter(ZXing::BarcodeFormat::QRCode)
+        .setMargin(4).encode(L"https://example.com/private-qr", 240, 240);
+    pixels.output.logical = {0, 0, qreal(bits.width()), qreal(bits.height())};
+    pixels.supplied = QImage(bits.width(), bits.height(), QImage::Format_RGB32);
+    for (int y = 0; y < bits.height(); ++y)
+      for (int x = 0; x < bits.width(); ++x)
+        pixels.supplied.setPixelColor(x, y, bits.get(x, y) ? Qt::black : Qt::white);
+    QVERIFY(controller.Execute(R"({"command":"qr","no-ui":true,"target":"monitor","frozen":true})").isEmpty());
+    QTRY_COMPARE_WITH_TIMEOUT(recognized.size(), 2, 10000);
+    QTRY_COMPARE(server.actions.size(), 4);
+    QVERIFY(!server.bodies.last().contains("private-qr"));
+    QVERIFY(server.actions.last().isEmpty());
+    QCOMPARE(QGuiApplication::clipboard()->text(), QString("https://example.com/private-qr"));
+    QVERIFY(config.load(R"({"notifications":{"events":{"qrSucceeded":{
+      "buttons":[],"content":{"text":true}}}}})", {}, &error));
+    controller.configure(config);
+    QVERIFY(controller.Execute(R"({"command":"qr","no-ui":true,"target":"monitor","frozen":true})").isEmpty());
+    QTRY_COMPARE_WITH_TIMEOUT(recognized.size(), 3, 10000);
+    QTRY_COMPARE(server.actions.size(), 5);
+    QVERIFY(server.bodies.last().contains("private-qr"));
+  }
+  void policiesFilterActionsAndReplaceWithoutReusingStaleTargets() {
+    auto bus = QDBusConnection::sessionBus();
+    FakeNotifications server;
+    QVERIFY(bus.registerObject("/org/freedesktop/Notifications", &server,
+        QDBusConnection::ExportAllSlots | QDBusConnection::ExportAllSignals));
+    QVERIFY(bus.registerService("org.freedesktop.Notifications"));
+    const auto cleanup = qScopeGuard([&] {
+      bus.unregisterService("org.freedesktop.Notifications");
+      bus.unregisterObject("/org/freedesktop/Notifications");
+    });
+    snip::NotificationActions notifications;
+    snip::NotificationOptions options;
+    options.event = "screenshotSaved";
+    options.buttons = {"folder"};
+    options.preview = false;
+    options.urgency = 2;
+    options.replace = true;
+    QSignalSpy files(&notifications, &snip::NotificationActions::fileOpenRequested);
+    QSignalSpy edits(&notifications, &snip::NotificationActions::editRequested);
+    QSignalSpy uploads(&notifications, &snip::NotificationActions::uploadRequested);
+    notifications.showSaved("Saved", "one", 750, "/one.png", "editor {}", true, "catbox", options);
+    notifications.showSaved("Saved", "two", 750, "/two.png", "editor {}", true, "catbox", options);
+    notifications.showSaved("Saved", "three", 750, "/three.png", "editor {}", true, "catbox", options);
+    QTRY_COMPARE(server.actions.size(), 3);
+    QTest::qWait(30);
+    QCOMPARE(server.replacements, (QList<uint>{0, 1, 1}));
+    QCOMPARE(server.ids, (QList<uint>{1, 1, 1}));
+    QCOMPARE(server.timeouts.last(), 750);
+    QCOMPARE(server.hints.last()["urgency"].toUInt(), 2u);
+    QVERIFY(!server.hints.last().contains("image-path"));
+    QCOMPARE(server.actions.last(), (QStringList{"folder", "Open Folder"}));
+    for (const auto &action : {"open", "edit", "upload", "lens"})
+      emit server.ActionInvoked(1, action);
+    QTest::qWait(30);
+    QCOMPARE(files.size(), 0);
+    QCOMPARE(edits.size(), 0);
+    QCOMPARE(uploads.size(), 0);
+    emit server.ActionInvoked(1, "folder");
+    QTRY_COMPARE(files.size(), 1);
+    QCOMPARE(files[0][0].toString(), "/three.png");
+    options.event = "recordingSaved";
+    notifications.showSaved("Saved", "video", 750, "/video.mp4", {}, false, {}, options);
+    QTRY_COMPARE(server.actions.size(), 4);
+    QCOMPARE(server.replacements.last(), 0u);
+    options.enabled = false;
+    notifications.showSaved("Disabled", {}, 1, "/disabled.png", {}, true, {}, options);
+    QTest::qWait(30);
+    QCOMPARE(server.actions.size(), 4);
+    options.enabled = true;
+    options.event = "uploadProgress";
+    options.buttons.clear();
+    options.timeout = 1200;
+    QSignalSpy cancelled(&notifications, &snip::NotificationActions::cancelRequested);
+    notifications.showProgress("Uploading", "No cancel", 50, options);
+    QTRY_COMPARE(server.actions.size(), 5);
+    QTest::qWait(30);
+    QVERIFY(server.actions.last().isEmpty());
+    QCOMPARE(server.timeouts.last(), 1200);
+    emit server.ActionInvoked(server.ids.last(), "cancel");
+    QTest::qWait(30);
+    QCOMPARE(cancelled.size(), 0);
+    notifications.closeProgress(50);
+    QTRY_VERIFY(server.closed.contains(server.ids.last()));
+    notifications.invalidate();
+    options.event = "screenshotSaved";
+    options.buttons = {"open"};
+    notifications.showSaved("New epoch", {}, 1, "/new.png", {}, true, {}, options);
+    QTRY_COMPARE(server.actions.size(), 6);
+    QCOMPARE(server.replacements.last(), 0u);
+  }
 
   void actionsKeepOriginalUrlsAndRequireExplicitClick() {
     auto bus = QDBusConnection::sessionBus();
@@ -179,5 +359,5 @@ private slots:
     QCOMPARE(server.actions[18], (QStringList{"open", "Open"}));
   }
 };
-QTEST_GUILESS_MAIN(NotificationTest)
+QTEST_MAIN(NotificationTest)
 #include "notification_test.moc"

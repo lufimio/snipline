@@ -296,6 +296,20 @@ bindings and login startup.
 
 ## Configuration
 
+Notifications support per-event enablement, button lists, timeouts, urgency,
+replacement and content visibility. Existing boolean settings still work;
+see [notification configuration](docs/notifications.md) for the schema, examples
+and event list.
+
+The shipped `config.example.json` includes all notification event sections with
+their current defaults and a `$schema` reference to
+[`config.schema.json`](config.schema.json) for editor completion and validation.
+Both files are installed under `share/snipline`. For offline editing, point
+`$schema` to the installed schema file (for example,
+`/usr/share/snipline/config.schema.json`, or `/usr/local/share/snipline/config.schema.json`
+for a default source install). Snipline treats `$schema` as metadata and never
+downloads it; an editor may fetch the online schema.
+
 The optional configuration file is:
 
 ```text
@@ -451,6 +465,10 @@ cmake -S . -B build-tests -G Ninja -DBUILD_TESTING=ON
 cmake --build build-tests --parallel
 ctest --test-dir build-tests --output-on-failure
 ```
+
+Optional JSON Schema checks use Python's `jsonschema` package:
+`python tests/config_schema_test.py`. This is a development-only dependency,
+not a runtime or package-build requirement.
 
 Some integration tests additionally use Python, FFmpeg, D-Bus utilities and a
 private PulseAudio server. Public-host upload tests require explicit opt-in;

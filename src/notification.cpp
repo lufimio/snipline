@@ -9,8 +9,11 @@
 namespace snip {
 QDBusMessage screenshotNotification(const QString &title, const QString &body,
                                     const QString &imagePath, int timeout,
-                                    const QStringList &actions) {
+                                    const QStringList &actions, quint8 urgency, uint replaces) {
   QVariantMap hints;
+  if (urgency <= 2) {
+    hints.insert("urgency", QVariant::fromValue(uchar(urgency)));
+  }
   // Saved files persist after overlays close and can be loaded asynchronously.
   const auto uri =
       imagePath.isEmpty() ? QString{} : QUrl::fromLocalFile(imagePath).toString(QUrl::FullyEncoded);
@@ -20,7 +23,7 @@ QDBusMessage screenshotNotification(const QString &title, const QString &body,
   auto message = QDBusMessage::createMethodCall("org.freedesktop.Notifications",
                                                 "/org/freedesktop/Notifications",
                                                 "org.freedesktop.Notifications", "Notify");
-  message.setArguments({QStringLiteral("Snipline"), uint(0),
+  message.setArguments({QStringLiteral("Snipline"), replaces,
                         uri.isEmpty() ? QStringLiteral("camera-photo") : uri, title,
                         body.toHtmlEscaped(), actions, hints, timeout});
   return message;
@@ -48,6 +51,10 @@ void NotificationActions::invalidate() {
   ++m_epoch;
   m_urls.clear();
   m_saved.clear();
+  m_allowed.clear();
+  m_replacements.clear();
+  m_pending.clear();
+  m_inFlight.clear();
   const auto tokens = m_activeProgress;
   for (const auto token : tokens) {
     closeProgress(token);
@@ -55,59 +62,132 @@ void NotificationActions::invalidate() {
 }
 
 void NotificationActions::show(const QString &title, const QString &body, int timeout,
-                               const QUrl &url) {
+                               const QUrl &url, const NotificationOptions &options) {
+  if (!options.enabled) {
+    return;
+  }
   const bool openable = url.isValid() && !url.host().isEmpty() && url.userInfo().isEmpty() &&
-                        (url.scheme() == "https" || url.scheme() == "http");
+                        (url.scheme() == "https" || url.scheme() == "http") &&
+                        options.buttons.contains("open");
   const auto message = screenshotNotification(
-      title, body, {}, timeout, openable ? QStringList{"open", "Open"} : QStringList{});
-  send(message, openable ? url : QUrl{});
+      title, body, {}, timeout, openable ? QStringList{"open", "Open"} : QStringList{},
+      options.urgency);
+  send(message, openable ? url : QUrl{}, {}, options);
 }
 
 void NotificationActions::showSaved(const QString &title, const QString &body, int timeout,
                                     const QString &filename, const QString &command, bool image,
-                                    const QString &upload) {
-  QStringList actions{"open", "Open", "folder", "Open Folder"};
+                                    const QString &upload, const NotificationOptions &options) {
+  if (!options.enabled) {
+    return;
+  }
+  QStringList actions;
+  if (options.buttons.contains("open")) {
+    actions += QStringList{"open", "Open"};
+  }
+  if (options.buttons.contains("folder")) {
+    actions += QStringList{"folder", "Open Folder"};
+  }
   // The desktop notification protocol has no disabled-action representation.
-  if (!command.trimmed().isEmpty()) {
+  if (!command.trimmed().isEmpty() && options.buttons.contains("edit")) {
     actions += QStringList{"edit", "Edit"};
   }
-  if (!upload.isEmpty()) {
+  if (!upload.isEmpty() && options.buttons.contains("upload")) {
     actions += QStringList{"upload", "Upload"};
   }
   const auto message =
-      screenshotNotification(title, body, image ? filename : QString{}, timeout, actions);
-  send(message, {}, {filename, command, upload});
+      screenshotNotification(title, body, image && options.preview ? filename : QString{}, timeout,
+                             actions, options.urgency);
+  send(message, {}, {filename, command, upload}, options);
 }
 
-void NotificationActions::send(const QDBusMessage &message, const QUrl &url,
-                               const SavedAction &saved) {
+void NotificationActions::send(QDBusMessage message, const QUrl &url, const SavedAction &saved,
+                               const NotificationOptions &options, quint64 token) {
+  const auto group = options.replace ? options.event : QString{};
+  if (!group.isEmpty()) {
+    if (m_inFlight.contains(group)) {
+      auto &pending = m_pending[group];
+      if (pending.size() >= 128) {
+        pending.dequeue();
+      }
+      pending.enqueue({message, url, saved, options, token});
+      return;
+    }
+    m_inFlight.insert(group);
+    auto arguments = message.arguments();
+    const auto previous = m_replacements.value(group);
+    arguments[1] = previous;
+    // Revoke old targets before the replacement is visible, not after its reply.
+    m_urls.remove(previous);
+    m_saved.remove(previous);
+    m_allowed.remove(previous);
+    m_progress.remove(previous);
+    message.setArguments(arguments);
+  }
+  QSet<QString> allowed;
+  const auto buttons = message.arguments()[5].toStringList();
+  for (int i = 0; i + 1 < buttons.size(); i += 2) {
+    allowed.insert(buttons[i]);
+  }
   const auto epoch = m_epoch;
   auto *pending =
       new QDBusPendingCallWatcher(QDBusConnection::sessionBus().asyncCall(message), this);
   connect(pending, &QDBusPendingCallWatcher::finished, this,
-          [this, epoch, url, saved](QDBusPendingCallWatcher *call) {
+          [this, epoch, url, saved, group, allowed, token](QDBusPendingCallWatcher *call) {
             const QDBusPendingReply<uint> reply = *call;
-            if (epoch == m_epoch && !reply.isError()) {
+            if (!reply.isError() && token &&
+                (epoch != m_epoch || !m_activeProgress.contains(token))) {
+              auto close = QDBusMessage::createMethodCall(
+                  "org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+                  "org.freedesktop.Notifications", "CloseNotification");
+              close.setArguments({reply.value()});
+              QDBusConnection::sessionBus().asyncCall(close);
+            } else if (epoch == m_epoch && !reply.isError()) {
               m_urls.remove(reply.value());
               m_saved.remove(reply.value());
-              if (m_urls.size() + m_saved.size() >= 128) {
+              m_allowed.remove(reply.value());
+              if (!group.isEmpty()) {
+                m_replacements[group] = reply.value();
+              }
+              if ((!url.isEmpty() || !saved.filename.isEmpty()) &&
+                  m_urls.size() + m_saved.size() >= 128) {
                 if (!m_urls.isEmpty()) {
+                  m_allowed.remove(m_urls.firstKey());
                   m_urls.erase(m_urls.begin());
                 } else {
+                  m_allowed.remove(m_saved.firstKey());
                   m_saved.erase(m_saved.begin());
                 }
               }
-              if (!url.isEmpty()) {
+              if (token) {
+                m_progress.insert(reply.value(), token);
+              } else if (!url.isEmpty()) {
                 m_urls.insert(reply.value(), url);
               } else if (!saved.filename.isEmpty()) {
                 m_saved.insert(reply.value(), saved);
               }
+              if (!allowed.isEmpty()) {
+                m_allowed.insert(reply.value(), allowed);
+              }
             }
             call->deleteLater();
+            if (epoch == m_epoch && !group.isEmpty()) {
+              m_inFlight.remove(group);
+              if (m_pending.contains(group) && !m_pending[group].isEmpty()) {
+                const auto next = m_pending[group].dequeue();
+                if (m_pending[group].isEmpty()) {
+                  m_pending.remove(group);
+                }
+                send(next.message, next.url, next.saved, next.options, next.token);
+              }
+            }
           });
 }
 
 void NotificationActions::actionInvoked(uint id, const QString &action) {
+  if (!m_allowed.value(id).contains(action)) {
+    return;
+  }
   if (action == "cancel" && m_progress.contains(id)) {
     const auto token = m_progress.value(id);
     closeProgress(token);
@@ -118,12 +198,15 @@ void NotificationActions::actionInvoked(uint id, const QString &action) {
     const auto saved = m_saved.value(id);
     if (action == "edit" && !saved.command.trimmed().isEmpty()) {
       m_saved.remove(id);
+      m_allowed.remove(id);
       emit editRequested(saved.filename, saved.command);
     } else if (action == "open" || action == "folder") {
       m_saved.remove(id);
+      m_allowed.remove(id);
       emit fileOpenRequested(saved.filename, action == "folder");
     } else if (action == "upload" && !saved.upload.isEmpty()) {
       m_saved.remove(id);
+      m_allowed.remove(id);
       emit uploadRequested(saved.filename, saved.upload, false);
     }
     return;
@@ -131,35 +214,39 @@ void NotificationActions::actionInvoked(uint id, const QString &action) {
   if (action != "open" || !m_urls.contains(id)) {
     return;
   }
-  emit openRequested(m_urls.take(id));
+  const auto url = m_urls.take(id);
+  m_allowed.remove(id);
+  emit openRequested(url);
 }
 
 void NotificationActions::notificationClosed(uint id, uint reason) {
   Q_UNUSED(reason)
   m_urls.remove(id);
   m_saved.remove(id);
+  m_allowed.remove(id);
+  for (auto it = m_replacements.begin(); it != m_replacements.end();) {
+    if (it.value() == id) {
+      it = m_replacements.erase(it);
+    } else {
+      ++it;
+    }
+  }
   if (m_progress.contains(id)) {
     m_activeProgress.remove(m_progress.take(id));
   }
 }
 
-void NotificationActions::showProgress(const QString &title, const QString &body, quint64 token) {
+void NotificationActions::showProgress(const QString &title, const QString &body, quint64 token,
+                                       const NotificationOptions &options) {
+  if (!options.enabled) {
+    return;
+  }
   m_activeProgress.insert(token);
-  const auto epoch = m_epoch;
-  const auto message = screenshotNotification(title, body, {}, 0, {"cancel", "Cancel"});
-  auto *pending =
-      new QDBusPendingCallWatcher(QDBusConnection::sessionBus().asyncCall(message), this);
-  connect(pending, &QDBusPendingCallWatcher::finished, this,
-          [this, epoch, token](QDBusPendingCallWatcher *call) {
-            const QDBusPendingReply<uint> reply = *call;
-            if (!reply.isError()) {
-              m_progress.insert(reply.value(), token);
-              if (epoch != m_epoch || !m_activeProgress.contains(token)) {
-                closeProgress(token);
-              }
-            }
-            call->deleteLater();
-          });
+  const auto message = screenshotNotification(
+      title, body, {}, options.event.isEmpty() ? 0 : options.timeout,
+      options.buttons.contains("cancel") ? QStringList{"cancel", "Cancel"} : QStringList{},
+      options.urgency);
+  send(message, {}, {}, options, token);
 }
 
 void NotificationActions::closeProgress(quint64 token) {
@@ -174,6 +261,14 @@ void NotificationActions::closeProgress(quint64 token) {
         "org.freedesktop.Notifications", "CloseNotification");
     message.setArguments({it.key()});
     QDBusConnection::sessionBus().asyncCall(message);
+    m_allowed.remove(it.key());
+    for (auto replacement = m_replacements.begin(); replacement != m_replacements.end();) {
+      if (replacement.value() == it.key()) {
+        replacement = m_replacements.erase(replacement);
+      } else {
+        ++replacement;
+      }
+    }
     it = m_progress.erase(it);
   }
 }
