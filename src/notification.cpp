@@ -42,6 +42,10 @@ NotificationActions::NotificationActions(QObject *parent) : QObject(parent) {
   connect(watcher, &QDBusServiceWatcher::serviceOwnerChanged, this,
           [this](const QString &, const QString &oldOwner, const QString &) {
             if (!oldOwner.isEmpty()) {
+              ++m_serviceEpoch;
+              m_visible.clear();
+              m_progress.clear();
+              m_activeProgress.clear();
               invalidate();
             }
           });
@@ -58,6 +62,25 @@ void NotificationActions::invalidate() {
   const auto tokens = m_activeProgress;
   for (const auto token : tokens) {
     closeProgress(token);
+  }
+}
+
+void NotificationActions::closeNotification(uint id) {
+  m_visible.remove(id);
+  auto message = QDBusMessage::createMethodCall(
+      "org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+      "org.freedesktop.Notifications", "CloseNotification");
+  message.setArguments({id});
+  QDBusConnection::sessionBus().asyncCall(message);
+}
+
+void NotificationActions::dismissAll() {
+  // Also invalidate queued/in-flight Notify calls. Their late replies must
+  // close the returned IDs instead of registering stale actions again.
+  invalidate();
+  const auto visible = m_visible;
+  for (const auto id : visible) {
+    closeNotification(id);
   }
 }
 
@@ -130,19 +153,24 @@ void NotificationActions::send(QDBusMessage message, const QUrl &url, const Save
     allowed.insert(buttons[i]);
   }
   const auto epoch = m_epoch;
+  const auto serviceEpoch = m_serviceEpoch;
   auto *pending =
       new QDBusPendingCallWatcher(QDBusConnection::sessionBus().asyncCall(message), this);
   connect(pending, &QDBusPendingCallWatcher::finished, this,
-          [this, epoch, url, saved, group, allowed, token](QDBusPendingCallWatcher *call) {
+          [this, epoch, serviceEpoch, url, saved, group, allowed,
+           token](QDBusPendingCallWatcher *call) {
             const QDBusPendingReply<uint> reply = *call;
-            if (!reply.isError() && token &&
-                (epoch != m_epoch || !m_activeProgress.contains(token))) {
-              auto close = QDBusMessage::createMethodCall(
-                  "org.freedesktop.Notifications", "/org/freedesktop/Notifications",
-                  "org.freedesktop.Notifications", "CloseNotification");
-              close.setArguments({reply.value()});
-              QDBusConnection::sessionBus().asyncCall(close);
-            } else if (epoch == m_epoch && !reply.isError()) {
+            if (!reply.isError() && serviceEpoch == m_serviceEpoch &&
+                (epoch != m_epoch || (token && !m_activeProgress.contains(token)))) {
+              closeNotification(reply.value());
+            } else if (serviceEpoch == m_serviceEpoch && epoch == m_epoch && !reply.isError()) {
+              // Track actionless notices too; otherwise UI opening cannot dismiss them.
+              if (!m_visible.contains(reply.value()) && m_visible.size() >= 256) {
+                const auto retired = *m_visible.begin();
+                closeNotification(retired);
+                notificationClosed(retired, 3);
+              }
+              m_visible.insert(reply.value());
               m_urls.remove(reply.value());
               m_saved.remove(reply.value());
               m_allowed.remove(reply.value());
@@ -221,6 +249,7 @@ void NotificationActions::actionInvoked(uint id, const QString &action) {
 
 void NotificationActions::notificationClosed(uint id, uint reason) {
   Q_UNUSED(reason)
+  m_visible.remove(id);
   m_urls.remove(id);
   m_saved.remove(id);
   m_allowed.remove(id);
@@ -256,11 +285,7 @@ void NotificationActions::closeProgress(quint64 token) {
       ++it;
       continue;
     }
-    auto message = QDBusMessage::createMethodCall(
-        "org.freedesktop.Notifications", "/org/freedesktop/Notifications",
-        "org.freedesktop.Notifications", "CloseNotification");
-    message.setArguments({it.key()});
-    QDBusConnection::sessionBus().asyncCall(message);
+    closeNotification(it.key());
     m_allowed.remove(it.key());
     for (auto replacement = m_replacements.begin(); replacement != m_replacements.end();) {
       if (replacement.value() == it.key()) {

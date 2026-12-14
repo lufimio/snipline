@@ -168,6 +168,12 @@ snipline upload --file "/path/to/file.png" --service pomf
 snipline lens region --live
 snipline lens --file "/path/to/image.png"
 
+# Existing saved files, using the numbering from `snipline recent`
+snipline upload --recent 1 --service catbox
+snipline qr --recent 2
+snipline ocr --recent 3
+snipline lens --recent 1
+
 # Background service and optional tray
 snipline daemon
 snipline daemon --tray
@@ -183,6 +189,33 @@ snipline doctor
 snipline help
 snipline record --help
 ```
+
+`recent`, `doctor`, and `record status` show readable, sectioned reports by
+default. Terminal output uses color; redirected output, `TERM=dumb`, and
+`NO_COLOR` disable it. For scripts, request the original JSON explicitly:
+
+```sh
+snipline recent --json
+snipline doctor -j
+snipline record status -j
+```
+
+JSON output contains no styling. D-Bus report methods still return JSON.
+Human-readable reports escape terminal control characters in paths and messages.
+
+`upload`, `qr`, `ocr`, and `lens` accept `--recent N` instead of `--file`.
+The index is **1-based**, newest first, and refers to the same combined
+screenshot/video list shown by `recent`; QR/OCR/Lens require that exact entry
+to be an image. Missing, empty, unreadable or unsuitable entries fail rather
+than selecting a different file. Upload accepts either images or recordings.
+Use `--service` with Upload or `--lens-service` with Lens to override the host.
+These commands execute on the saved file without a selector; uploads/Lens are
+explicit network actions, while QR/OCR remain local.
+
+Recent history belongs to the running resident, contains at most 32 saves,
+and disappears on restart/`forget`. `--recent` never scans output directories
+or starts a resident to reconstruct history. It cannot be combined with
+`--file`, a target, live/frozen timing, or capture-setting overrides.
 
 Live selection is the default. **Enter or Space** confirms; **Escape** cancels
 selection. The arrow menu offers save/copy/open/editor/upload actions as

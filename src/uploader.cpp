@@ -489,6 +489,13 @@ void Uploader::fail(const QString &message) {
   emit failed(message);
 }
 
+void Uploader::dismissError() {
+  if (!m_error.isEmpty()) {
+    m_error.clear();
+    emit changed();
+  }
+}
+
 void Uploader::cancel() {
   if (!busy()) {
     return;

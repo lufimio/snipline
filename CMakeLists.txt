@@ -41,7 +41,7 @@ add_library(snipline_core STATIC
     src/core/geometry.cpp src/core/selection.cpp
     src/core/theme.cpp src/core/exporter.cpp src/core/outputs.cpp src/core/windowtargets.cpp src/core/config.cpp
     src/core/recordingsession.cpp src/core/editorcommand.cpp src/core/actionrequest.cpp
-    src/core/notificationconfig.cpp)
+    src/core/notificationconfig.cpp src/core/commandoutput.cpp)
 target_include_directories(snipline_core PUBLIC src)
 target_link_libraries(snipline_core PUBLIC Qt6::Core Qt6::Gui)
 target_compile_options(snipline_core PRIVATE -Wall -Wextra -Wpedantic)
@@ -174,7 +174,8 @@ if(BUILD_TESTING)
         qt_add_resources(snipline_notification_tests notification_ui PREFIX "/" FILES ${SNIPLINE_UI_RESOURCES})
         target_link_libraries(snipline_notification_tests PRIVATE snipline_app Qt6::Test Qt6::Widgets Qt6::Svg PkgConfig::ZXing)
         add_test(NAME notifications COMMAND ${DBUS_RUN_SESSION} -- $<TARGET_FILE:snipline_notification_tests>)
-        set_tests_properties(notifications PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+        set_tests_properties(notifications PROPERTIES ENVIRONMENT
+            "QT_QPA_PLATFORM=offscreen;QT_QUICK_CONTROLS_STYLE=Basic;QT_STYLE_OVERRIDE=Fusion;QT_QPA_PLATFORMTHEME=;XDG_CURRENT_DESKTOP=;WAYLAND_DISPLAY=snipline-test-unavailable;DISPLAY=")
         qt_add_executable(snipline_instance_tests tests/instance_test.cpp)
         target_link_libraries(snipline_instance_tests PRIVATE Qt6::Test Qt6::DBus)
         add_test(NAME instance COMMAND ${DBUS_RUN_SESSION} --

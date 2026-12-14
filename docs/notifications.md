@@ -137,6 +137,15 @@ disable `errorDetails` and leave `text` off when minimizing disclosure.
 
 ## Desktop limitations
 
+Opening a selector (including a minimal picker) or reopening recording controls
+dismisses existing Snipline desktop notifications and invalidates their buttons.
+Queued notifications from before the opening are discarded; late replies are
+closed rather than replayed on a later opening. Old upload-error toasts are also
+cleared. This dismisses notifications only—it does not cancel an upload or delete
+saved files. New operation results can still notify normally.
+
+Hidden UI warmup and fully specified `--no-ui` actions do not dismiss notifications.
+
 The desktop notification server ultimately controls presentation. Some servers
 ignore urgency, requested timeouts, replacement IDs or buttons. Replacement
 tracking and action permissions are cleared when the session locks or the

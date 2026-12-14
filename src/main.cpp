@@ -1,4 +1,5 @@
 #include "controller.h"
+#include "core/commandoutput.h"
 #include "desktop.h"
 #include "doctor.h"
 #include "startuptiming.h"
@@ -116,7 +117,12 @@ void configure(QCommandLineParser &parser, const QString &scope = {},
   parser.setApplicationDescription("Snipline — Wayland screenshots and recording");
   parser.addHelpOption();
   parser.addVersionOption();
-  if (scope == "control" || scope == "doctor") {
+  if (scope.isEmpty() || scope == "doctor" || scope == "recent" || scope == "status") {
+    parser.addOption(
+        {QStringList{"j", "json"},
+         "Use JSON for doctor, recent or record status instead of a readable report."});
+  }
+  if (scope == "control" || scope == "doctor" || scope == "recent" || scope == "status") {
     return;
   }
   parser.addOption({"tray", "Show the optional system tray icon for this resident instance."});
@@ -124,6 +130,7 @@ void configure(QCommandLineParser &parser, const QString &scope = {},
       (isRecognitionCommand(scope) || scope == "lens") && !targetSpecified;
   if (scope.isEmpty() || scope == "upload" || acceptsImageFile) {
     parser.addOption({"file", "Use an existing file (upload) or image (qr/ocr/lens).", "path"});
+    parser.addOption({"recent", "Use the Nth recent file from the resident (1 is newest).", "N"});
   }
   if (scope.isEmpty() || scope == "upload" || scope == "capture" || scope == "record") {
     parser.addOption({"service",
@@ -228,14 +235,15 @@ bool showCommandHelp(QStringList path) {
            "  ocr [target]            Recognize text and copy it\n"
            "  qr|ocr --file <path>    Recognize a saved capture or existing image\n"
            "  upload --file <path>    Upload an existing file and copy its URL\n"
+           "  upload|qr|ocr|lens --recent <N>  Act on the Nth recent file (1 is newest)\n"
            "  lens [target]           Upload an image and search with Google Lens\n"
            "  lens --file <path>      Search with an existing local image\n"
            "  daemon                  Start the resident instance without a selector\n"
-           "  recent                  Print bounded recent-file metadata as JSON\n"
+           "  recent                  Show recent captures (-j for JSON)\n"
            "  forget                  Forget recent metadata without deleting files\n"
            "  cancel                  Cancel selection/recognition/upload or discard recording\n"
            "  quit                    Finalize recording and quit the resident instance\n"
-           "  doctor                  Print JSON capability diagnostics; no capture\n"
+           "  doctor                  Show capability diagnostics (-j for JSON); no capture\n"
            "  help [command] [child]  Show help without a graphical session\n\n"
            "Targets: region, monitor, window. --no-ui executes without a toolbar/confirmation.\n"
            "Recording controls: pause, resume, stop, discard, status.\n"
@@ -247,6 +255,7 @@ bool showCommandHelp(QStringList path) {
         << " [options]\n";
     if ((recognition || lens) && child.isEmpty()) {
       out << "       snipline " << root << " --file <path> [options]\n";
+      out << "       snipline " << root << " --recent <N> [options]\n";
     }
     out << "\nPositional arguments:\n";
     if (child.isEmpty()) {
@@ -267,7 +276,7 @@ bool showCommandHelp(QStringList path) {
              "  pause, resume           Toggle running/paused state (both the same toggle)\n"
              "  stop                    Finalize and save\n"
              "  discard                 Discard without saving\n"
-             "  status                  Print recording state/elapsed time as JSON\n\n";
+             "  status                  Show recording state/elapsed time (-j for JSON)\n\n";
     }
     out << "Behavior:\n  ";
     if (root == "record") {
@@ -295,7 +304,7 @@ bool showCommandHelp(QStringList path) {
            "  Escape cancels minimal selection. Output files are never overwritten.\n\n";
   } else {
     out << "Usage: snipline " << root << (child.isEmpty() ? "" : " " + child)
-        << (root == "upload" ? " --file <path>" : "")
+        << (root == "upload" ? " (--file <path> | --recent <N>)" : "")
         << " [options]\n\n"
            "Positional arguments: none after the command shown above.\n\n";
     if (child == "pause" || child == "resume") {
@@ -307,14 +316,17 @@ bool showCommandHelp(QStringList path) {
       out << "Cancel selection/recognition/upload or discard recording without saving.\n"
              "No running instance is a successful no-op.\n\n";
     } else if (child == "status") {
-      out << "Print JSON recording state, elapsed time and output/error details.\n"
+      out << "Show recording state, elapsed time and output/error details (-j for JSON).\n"
              "Without a running instance, reports Idle; does not start one.\n\n";
     } else if (root == "quit") {
       out << "Finalize recording and quit. No instance is a successful no-op.\n\n";
     } else if (root == "daemon") {
       out << "Start the resident instance; no selector opens. Already running: no-op.\n\n";
     } else if (root == "doctor") {
-      out << "Print JSON capabilities without requesting pixels or recording streams.\n\n";
+      out << "Show capabilities without requesting pixels or recording streams (-j for JSON).\n\n";
+    } else if (root == "recent") {
+      out << "Show recent captures with timestamps and paths (-j for JSON).\n"
+             "Without a running instance, the list is empty; does not start one.\n\n";
     } else if (root == "upload") {
       out << "Upload a local file and copy its HTTP(S) URL. The local file is retained.\n"
              "Runs immediately without an extra confirmation dialog; never uploads on import.\n"
@@ -322,8 +334,19 @@ bool showCommandHelp(QStringList path) {
              "Cancel from the progress notification, recording UI or 'snipline cancel'.\n\n";
     }
   }
+  if (root == "upload" || recognition || lens) {
+    out << "Recent files: --recent <N> uses the same 1-based order as 'snipline recent'.\n"
+           "  Requires a resident with history; never scans directories or skips unusable "
+           "entries.\n"
+           "  Conflicts with --file, targets, live/frozen and capture options.\n"
+           "  Upload supports --service; Lens supports --lens-service.\n\n";
+  }
   QCommandLineParser options;
-  configure(options, recordingControl || isTopLevelControlCommand(root) ? "control" : root,
+  configure(options,
+            recordingControl                 ? (child == "status" ? "status" : "control")
+            : root == "recent"               ? "recent"
+            : isTopLevelControlCommand(root) ? "control"
+                                             : root,
             !child.isEmpty());
   const auto nativeHelp = options.helpText();
   out << nativeHelp.mid(nativeHelp.indexOf("Options:\n"));
@@ -365,6 +388,8 @@ int main(int argc, char **argv) {
   const bool recognition = isRecognitionCommand(command);
   const bool lens = command == "lens";
   const bool uploading = command == "upload";
+  const bool recentRequest = parser.isSet("recent");
+  int recentIndex = 0;
   const bool selecting = command == "capture" || (command == "record" && !recordControl);
   const bool control = isTopLevelControlCommand(command) || recordControl;
   const QStringList requestFlags{"no-ui",
@@ -416,18 +441,44 @@ int main(int argc, char **argv) {
     if (parser.isSet("file") && ((!recognition && !lens && !uploading) || !action.isEmpty())) {
       return fail("--file is only valid with qr/ocr/lens/upload without a target.");
     }
-    if (uploading && !parser.isSet("file")) {
-      return fail("Upload requires --file <path>.");
+    if (recentRequest) {
+      if ((!uploading && !recognition && !lens) || !action.isEmpty() || parser.isSet("file")) {
+        return fail("--recent is only valid with upload/qr/ocr/lens, without --file or a target.");
+      }
+      bool ok = false;
+      recentIndex = parser.value("recent").toInt(&ok);
+      if (!ok || recentIndex < 1 || recentIndex > 32 || parser.values("recent").size() != 1) {
+        return fail("--recent requires one integer from 1 to 32 (1 is newest).");
+      }
+      for (const auto &flag : requestFlags) {
+        if (flag != "lens-service" && parser.isSet(flag)) {
+          return fail("--recent cannot be combined with --" + flag + ".");
+        }
+      }
+      for (const auto &flag :
+           {"live", "frozen", "directory", "format", "config", "theme", "tray"}) {
+        if (parser.isSet(flag)) {
+          return fail(QString("--recent cannot be combined with --%1.").arg(flag));
+        }
+      }
+    }
+    if (uploading && !parser.isSet("file") && !recentRequest) {
+      return fail("Upload requires --file <path> or --recent <N>.");
     }
     QCommandLineParser scoped;
-    configure(scoped, control ? "control" : command, !action.isEmpty());
+    configure(scoped,
+              command == "recent" || command == "status" ? command
+              : control                                  ? "control"
+                                                         : command,
+              !action.isEmpty());
     if (!scoped.parse(arguments)) {
       return fail(scoped.errorText());
     }
   }
   // Parse first so command names used as option values do not affect whether
   // the process needs a graphical application.
-  const bool headless = help || parser.isSet("version") || control || command == "doctor";
+  const bool headless =
+      help || parser.isSet("version") || control || command == "doctor" || recentRequest;
   // Most invocations only forward a command. Do not initialize Wayland, fonts,
   // widgets or the graphics stack just to send a D-Bus message.
   //
@@ -459,8 +510,23 @@ int main(int argc, char **argv) {
     return 0;
   }
   if (command == "doctor") {
-    return snip::doctor();
+    return snip::doctor(parser.isSet("json"));
   }
+  const auto printReport = [&](const QString &kind, const QString &json) {
+    QJsonParseError error;
+    const auto document = QJsonDocument::fromJson(json.toUtf8(), &error);
+    if (error.error != QJsonParseError::NoError ||
+        (kind == "recent" ? !document.isArray() : !document.isObject())) {
+      return fail("The resident returned an invalid " + kind + " report.");
+    }
+    QTextStream out(stdout);
+    if (parser.isSet("json")) {
+      out << json << (json.endsWith('\n') ? "" : "\n");
+    } else {
+      out << snip::formatCommandOutput(kind, document, snip::terminalColorsEnabled());
+    }
+    return 0;
+  };
   snip::Config config;
   auto bus = QDBusConnection::sessionBus();
   if (!bus.isConnected()) {
@@ -473,6 +539,20 @@ int main(int argc, char **argv) {
                           << clientTimer.elapsed() << " ms (no GUI initialization)" << Qt::endl;
     }
   });
+  if (recentRequest) {
+    if (!residentActive) {
+      return fail("No running Snipline instance; recent history is kept in resident memory.");
+    }
+    QDBusInterface remote(service, objectPath, service, bus);
+    const QDBusReply<QString> reply = remote.call("RecentAction", command, recentIndex,
+                                                  uploading ? parser.value("service")
+                                                  : lens    ? parser.value("lens-service")
+                                                            : QString{});
+    if (!reply.isValid()) {
+      return fail(reply.error().message());
+    }
+    return reply.value().isEmpty() ? 0 : fail(reply.value());
+  }
   if (residentActive &&
       ((!advancedRequest && (parser.isSet("directory") || parser.isSet("format"))) ||
        parser.isSet("theme") || parser.isSet("config") || parser.isSet("tray"))) {
@@ -597,7 +677,7 @@ int main(int argc, char **argv) {
         return fail(reply.errorMessage());
       }
       if (command == "recent") {
-        QTextStream(stdout) << reply.arguments().value(0).toString() << '\n';
+        return printReport("recent", reply.arguments().value(0).toString());
       }
       return 0;
     }
@@ -635,8 +715,7 @@ int main(int argc, char **argv) {
         return fail(reply.error().message());
       }
       if (command == "status") {
-        QTextStream(stdout) << reply.value() << '\n';
-        return 0;
+        return printReport("status", reply.value());
       }
       return reply.value().isEmpty() ? 0 : fail(reply.value());
     }
@@ -657,12 +736,10 @@ int main(int argc, char **argv) {
   }
   if (control) {
     if (command == "recent") {
-      QTextStream(stdout) << "[]\n";
-      return 0;
+      return printReport("recent", "[]");
     }
     if (command == "status") {
-      QTextStream(stdout) << "{\"recording\":false,\"state\":\"Idle\"}\n";
-      return 0;
+      return printReport("status", "{\"recording\":false,\"state\":\"Idle\"}");
     }
     if (command == "toggle" || command == "stop") {
       return fail("No running Snipline instance.");

@@ -28,6 +28,7 @@ public:
                     const NotificationOptions &options = {});
   void closeProgress(quint64 token);
   void invalidate();
+  void dismissAll();
 signals:
   void openRequested(const QUrl &url);
   void editRequested(const QString &filename, const QString &command);
@@ -40,6 +41,7 @@ private slots:
 
 private:
   QMap<uint, QUrl> m_urls;
+  QSet<uint> m_visible;
   QMap<uint, QSet<QString>> m_allowed;
   QMap<QString, uint> m_replacements;
   QSet<QString> m_inFlight;
@@ -64,5 +66,7 @@ private:
   void send(QDBusMessage message, const QUrl &url, const SavedAction &saved = {},
             const NotificationOptions &options = {}, quint64 token = 0);
   quint64 m_epoch = 0;
+  quint64 m_serviceEpoch = 0;
+  void closeNotification(uint id);
 };
 } // namespace snip

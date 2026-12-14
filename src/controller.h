@@ -288,6 +288,7 @@ public slots:
   Q_SCRIPTABLE QString Stop();
   Q_SCRIPTABLE QString Status() const;
   Q_SCRIPTABLE QString Recent() const;
+  Q_SCRIPTABLE QString RecentAction(const QString &action, int index, const QString &destination);
   Q_SCRIPTABLE void ClearRecent();
   void openRecent(const QString &filename);
   void SessionLocked();
@@ -303,6 +304,7 @@ private slots:
 private:
   void showFrames(QVector<Frame> frames);
   void prepareOverlayEngine();
+  void dismissNotifications();
   void advanceRequest();
   void restoreRequestDefaults();
   std::optional<ActionRequest> m_request;

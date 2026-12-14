@@ -1,16 +1,22 @@
 #include "notification.h"
 #include "controller.h"
 #include <QDBusConnection>
+#include <QDBusContext>
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QGuiApplication>
 #include <QScreen>
 #include <QClipboard>
+#include <QQuickView>
+#include <QQuickItem>
+#include <QDesktopServices>
+#include <QStandardPaths>
+#include <QProcess>
 #include <ZXing/MultiFormatWriter.h>
 #include <ZXing/BitMatrix.h>
 #include <QtTest>
 
-class FakeNotifications : public QObject {
+class FakeNotifications : public QObject, protected QDBusContext {
   Q_OBJECT
   Q_CLASSINFO("D-Bus Interface", "org.freedesktop.Notifications")
 public:
@@ -21,6 +27,16 @@ public:
   QList<uint> replacements, ids;
   QList<int> timeouts;
   QList<QVariantMap> hints;
+  bool delayReplies = false;
+  QDBusConnection replyConnection = QDBusConnection::sessionBus();
+  QList<QPair<QDBusMessage, uint>> pendingReplies;
+  void releaseReplies() {
+    delayReplies = false;
+    const auto replies = pendingReplies;
+    pendingReplies.clear();
+    for (const auto &reply : replies)
+      replyConnection.send(reply.first.createReply(QVariant::fromValue(reply.second)));
+  }
 public slots:
 
   uint Notify(const QString &, uint replaces, const QString &, const QString &, const QString &body,
@@ -32,6 +48,11 @@ public slots:
     hints.append(metadata);
     const uint id = replaces ? replaces : next++;
     ids.append(id);
+    if (delayReplies) {
+      replyConnection = connection();
+      setDelayedReply(true);
+      pendingReplies.append({message(), id});
+    }
     return id;
   }
 
@@ -45,9 +66,287 @@ signals:
   void NotificationClosed(uint id, uint reason);
 };
 
+class RecentUrlSink : public QObject {
+  Q_OBJECT
+public:
+  QList<QUrl> urls;
+public slots:
+  void open(const QUrl &url) { urls.append(url); }
+};
+
 class NotificationTest : public QObject {
   Q_OBJECT
 private slots:
+  void recentFileActionsResolveExactPositionsWithoutFallback() {
+    const auto python = QStandardPaths::findExecutable("python");
+    if (python.isEmpty()) QSKIP("Python loopback fixture unavailable");
+    QTemporaryDir directory;
+    const auto portFile = directory.filePath("port");
+    const auto bodyFile = directory.filePath("body");
+    QProcess server;
+    server.start(python, {"-u", QFINDTESTDATA("fixtures/upload_server.py"), portFile, bodyFile});
+    QVERIFY(server.waitForStarted());
+    const auto stop = qScopeGuard([&] { server.kill(); server.waitForFinished(); });
+    QTRY_VERIFY(QFileInfo(portFile).size() > 0);
+    QFile port(portFile);
+    QVERIFY(port.open(QIODevice::ReadOnly));
+    const auto endpoint = "http://127.0.0.1:" + QString::fromUtf8(port.readAll()) + "/upload";
+    QFile profile(directory.filePath("host.sxcu"));
+    QVERIFY(profile.open(QIODevice::WriteOnly));
+    profile.write(QJsonDocument(QJsonObject{{"Name", "RecentFixture"}, {"RequestURL", endpoint},
+      {"RequestMethod", "POST"}, {"Body", "MultipartFormData"},
+      {"FileFormName", "file"}, {"URL", "{response}"}}).toJson());
+    profile.close();
+    const auto older = directory.filePath("older.png"), newer = directory.filePath("newer.png");
+    QImage image(32, 32, QImage::Format_RGB32);
+    image.fill(Qt::red);
+    QVERIFY(image.save(older));
+    image.fill(Qt::blue);
+    QVERIFY(image.save(newer));
+    QFile video(directory.filePath("latest.mp4"));
+    QVERIFY(video.open(QIODevice::WriteOnly));
+    video.write("synthetic most recent video");
+    video.close();
+    snip::Uploader uploader(nullptr, directory.filePath("storage"));
+    snip::Controller controller(directory.path(), "png", {}, nullptr, nullptr, nullptr,
+                                nullptr, nullptr, nullptr, nullptr, &uploader);
+    snip::Config config;
+    config.notifications = false;
+    config.uploaders = {profile.fileName()};
+    config.uploadDestination = config.lensDestination = "sxcu:RecentFixture";
+    controller.configure(config);
+    QVERIFY(!QFile::exists(bodyFile)); // Configuration never uploads.
+    QVERIFY(controller.RecentAction("qr", 1, {}).contains("0 available"));
+    emit controller.fileSaved(older, true);
+    emit controller.fileSaved(newer, true);
+    emit controller.fileSaved(video.fileName(), false);
+    const auto history = controller.Recent();
+    for (const auto &action : {"qr", "ocr", "lens"})
+      QVERIFY(controller.RecentAction(action, 1, {}).contains("video"));
+    QVERIFY(controller.RecentAction("qr", 0, {}).contains("between 1 and 32"));
+    QVERIFY(controller.RecentAction("qr", 33, {}).contains("between 1 and 32"));
+    QVERIFY(controller.RecentAction("qr", 4, {}).contains("3 available"));
+    QVERIFY(!controller.RecentAction("unknown", 1, {}).isEmpty());
+    QVERIFY(!controller.RecentAction("qr", 2, "catbox").isEmpty());
+    QVERIFY(!QFile::exists(bodyFile));
+    auto *recognition = static_cast<snip::Recognition *>(controller.recognition());
+    QSignalSpy recognized(recognition, &snip::Recognition::finished);
+    QVERIFY(controller.RecentAction("qr", 2, {}).isEmpty());
+    QCOMPARE(recognition->sourceFile(), newer);
+    QTRY_COMPARE_WITH_TIMEOUT(recognized.size(), 1, 10000);
+    QVERIFY(controller.RecentAction("ocr", 3, {}).isEmpty());
+    QCOMPARE(recognition->sourceFile(), older);
+    QCOMPARE(recognition->kind(), QString("ocr"));
+    controller.closeRecognition();
+    QVERIFY(controller.RecentAction("upload", 1, "sxcu:RecentFixture").isEmpty());
+    QTRY_VERIFY_WITH_TIMEOUT(!uploader.busy(), 10000);
+    QVERIFY2(uploader.error().isEmpty(), qPrintable(uploader.error()));
+    auto uploaded = [&] {
+      QFile file(bodyFile);
+      return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray{};
+    };
+    QVERIFY(uploaded().contains("synthetic most recent video"));
+    RecentUrlSink sink;
+    QDesktopServices::setUrlHandler("https", &sink, "open");
+    const auto resetHandler = qScopeGuard([] { QDesktopServices::unsetUrlHandler("https"); });
+    QVERIFY(controller.RecentAction("lens", 2, {}).isEmpty());
+    QTRY_VERIFY_WITH_TIMEOUT(!uploader.busy(), 10000);
+    QVERIFY2(uploader.error().isEmpty(), qPrintable(uploader.error()));
+    QTRY_COMPARE(sink.urls.size(), 1);
+    QCOMPARE(sink.urls.first().host(), QString("lens.google.com"));
+    QFile newerFile(newer);
+    QVERIFY(newerFile.open(QIODevice::ReadOnly));
+    QVERIFY(uploaded().contains(newerFile.readAll()));
+    newerFile.close();
+    QVERIFY(controller.RecentAction("lens", 3, "sxcu:RecentFixture").isEmpty());
+    QTRY_VERIFY_WITH_TIMEOUT(!uploader.busy(), 10000);
+    QVERIFY(uploader.error().isEmpty());
+    QTRY_COMPARE(sink.urls.size(), 2);
+    QFile olderFile(older);
+    QVERIFY(olderFile.open(QIODevice::ReadOnly));
+    QVERIFY(uploaded().contains(olderFile.readAll()));
+    QCOMPARE(controller.Recent(), history); // Acting on entries never reorders the list.
+    QVERIFY(QFile::remove(newer));
+    const auto lastBody = uploaded();
+    QVERIFY(controller.RecentAction("upload", 2, "sxcu:RecentFixture").contains("missing"));
+    QVERIFY(controller.RecentAction("qr", 2, {}).contains("missing"));
+    QCOMPARE(uploaded(), lastBody);
+    for (auto *window : QGuiApplication::topLevelWindows()) QVERIFY(!window->isVisible());
+    controller.ClearRecent();
+    QVERIFY(controller.RecentAction("upload", 1, {}).contains("0 available"));
+    QVERIFY(QFile::exists(older));
+    QVERIFY(QFile::exists(video.fileName()));
+    emit controller.fileSaved(older, true);
+    controller.SessionLocked();
+    QVERIFY(controller.RecentAction("upload", 1, {}).contains("locked"));
+  }
+  void uiOpeningDismissesOldNoticesAndDoesNotReplayUploadErrors() {
+    class Pixels : public snip::CaptureBackend {
+    public:
+      snip::Output output{QGuiApplication::primaryScreen()->name(), {0, 0, 640, 480}, 1};
+      bool requiresWayland() const override { return false; }
+      void startLive() override { emit ready({{output, {}}}); }
+      void start() override {
+        QImage image(640, 480, QImage::Format_RGB32);
+        image.fill(Qt::red);
+        emit ready({{output, image}});
+      }
+      void captureLive(const QVector<snip::Output> &) override { start(); }
+      void verifyLayout(const QVector<snip::Output> &) override { emit layoutVerified(); }
+      void cancel() override {}
+    };
+    class Barrier : public snip::SurfaceBarrier {
+    public:
+      void start() override { emit synchronized(); }
+      void cancel() override {}
+    };
+    class Recorder : public snip::VideoRecorder {
+    public:
+      void start(quint64 generation, snip::RecordingOptions, const QImage &) override {
+        emit started(generation);
+      }
+      void submitFrame(const QImage &) override {}
+      void cancel() override {}
+    };
+    auto bus = QDBusConnection::sessionBus();
+    FakeNotifications server;
+    QVERIFY(bus.registerObject("/org/freedesktop/Notifications", &server,
+        QDBusConnection::ExportAllSlots | QDBusConnection::ExportAllSignals));
+    QVERIFY(bus.registerService("org.freedesktop.Notifications"));
+    const auto cleanup = qScopeGuard([&] {
+      bus.unregisterService("org.freedesktop.Notifications");
+      bus.unregisterObject("/org/freedesktop/Notifications");
+    });
+    QTemporaryDir directory;
+    Pixels pixels;
+    Barrier barrier;
+    Recorder recorder;
+    snip::Uploader uploader(nullptr, directory.path());
+    snip::Controller controller(directory.path(), "png", {}, nullptr, &pixels, nullptr,
+                                &barrier, nullptr, &recorder, nullptr, &uploader);
+    snip::Config config;
+    config.countdown = 0;
+    controller.configure(config);
+    QVERIFY(!controller.Upload(directory.filePath("missing.png"), "catbox").isEmpty());
+    QTRY_COMPARE(server.ids.size(), 1);
+    QTest::qWait(30);
+    QVERIFY(!uploader.error().isEmpty());
+    QVERIFY(QMetaObject::invokeMethod(&controller, "warmOverlays"));
+    QTest::qWait(30);
+    QVERIFY(server.closed.isEmpty()); // Hidden warmup is not a UI opening.
+    QVERIFY(controller.CaptureWithMode("monitor", true).isEmpty());
+    QTRY_VERIFY(server.closed.contains(1));
+    QVERIFY(uploader.error().isEmpty());
+    auto visibleView = []() -> QQuickView * {
+      for (auto *window : QGuiApplication::topLevelWindows())
+        if (auto *view = qobject_cast<QQuickView *>(window); view && view->isVisible()) return view;
+      return nullptr;
+    };
+    QVERIFY(visibleView());
+    QVERIFY(visibleView()->rootObject()->property("statusMessage").toString().isEmpty());
+    controller.cancel();
+    const auto direct = R"({"no-ui":true,"target":"monitor","frozen":true,"action":"copy"})";
+    QVERIFY(controller.Execute(direct).isEmpty());
+    QTRY_COMPARE(server.ids.size(), 2);
+    QTest::qWait(30);
+    QVERIFY(controller.Execute(direct).isEmpty());
+    QTRY_COMPARE(server.ids.size(), 3);
+    QTest::qWait(30);
+    QVERIFY(!server.closed.contains(2)); // Fully no-UI requests leave previous notices alone.
+    QVERIFY(!server.closed.contains(3));
+    QVERIFY(controller.CaptureWithMode("monitor", true).isEmpty());
+    QTRY_VERIFY(server.closed.contains(2) && server.closed.contains(3));
+    controller.cancel();
+    QVERIFY(controller.CaptureWithMode("monitor", true).isEmpty());
+    QTest::qWait(30);
+    QCOMPARE(server.ids.size(), 3);
+    QVERIFY(visibleView()->rootObject()->property("statusMessage").toString().isEmpty());
+    controller.cancel();
+    QVERIFY(controller.Record("monitor", "webm", false, false).isEmpty());
+    controller.confirm();
+    QCOMPARE(controller.recordingState(), QString("Recording"));
+    emit uploader.completed(QUrl("https://example.com/new-upload"), {}, "catbox", false);
+    QTRY_COMPARE(server.ids.size(), 4);
+    QTest::qWait(30);
+    QVERIFY(controller.Capture("monitor").isEmpty()); // Explicitly reopen recording controls.
+    QTRY_VERIFY(server.closed.contains(4));
+    controller.cancel();
+  }
+  void dismissalClosesActionlessSavedAndProgressNoticesWithoutCancelling() {
+    auto bus = QDBusConnection::sessionBus();
+    FakeNotifications server;
+    QVERIFY(bus.registerObject("/org/freedesktop/Notifications", &server,
+        QDBusConnection::ExportAllSlots | QDBusConnection::ExportAllSignals));
+    QVERIFY(bus.registerService("org.freedesktop.Notifications"));
+    const auto cleanup = qScopeGuard([&] {
+      bus.unregisterService("org.freedesktop.Notifications");
+      bus.unregisterObject("/org/freedesktop/Notifications");
+    });
+    snip::NotificationActions notifications;
+    QSignalSpy files(&notifications, &snip::NotificationActions::fileOpenRequested);
+    QSignalSpy opened(&notifications, &snip::NotificationActions::openRequested);
+    QSignalSpy cancelled(&notifications, &snip::NotificationActions::cancelRequested);
+    notifications.showSaved("Saved", {}, 5000, "/saved.png", {}, true, "catbox");
+    notifications.show("Error without actions", "Details", 5000);
+    notifications.show("QR", {}, 5000, QUrl("https://example.com/old"));
+    notifications.showProgress("Uploading", {}, 70);
+    QTRY_COMPARE(server.ids.size(), 4);
+    QTest::qWait(30);
+    notifications.dismissAll();
+    QTRY_COMPARE(server.closed.size(), 4);
+    for (uint id = 1; id <= 4; ++id) {
+      QVERIFY(server.closed.contains(id));
+      emit server.ActionInvoked(id, "open");
+      emit server.ActionInvoked(id, "cancel");
+    }
+    QTest::qWait(30);
+    QCOMPARE(files.size(), 0);
+    QCOMPARE(opened.size(), 0);
+    QCOMPARE(cancelled.size(), 0);
+    notifications.dismissAll();
+    QTest::qWait(30);
+    QCOMPARE(server.closed.size(), 4); // Dismissed IDs are not carried into the next opening.
+    QCOMPARE(server.ids.size(), 4);
+  }
+  void dismissalDropsQueuedNoticesAndClosesDelayedReplies() {
+    // A separate connection avoids Qt's local-call shortcut, which disallows delayed replies.
+    const QString connectionName = "snipline-delayed-notification-server";
+    auto bus = QDBusConnection::connectToBus(QDBusConnection::SessionBus, connectionName);
+    FakeNotifications server;
+    server.delayReplies = true;
+    QVERIFY(bus.registerObject("/org/freedesktop/Notifications", &server,
+        QDBusConnection::ExportAllSlots | QDBusConnection::ExportAllSignals));
+    QVERIFY(bus.registerService("org.freedesktop.Notifications"));
+    const auto cleanup = qScopeGuard([&] {
+      bus.unregisterService("org.freedesktop.Notifications");
+      bus.unregisterObject("/org/freedesktop/Notifications");
+      QDBusConnection::disconnectFromBus(connectionName);
+    });
+    snip::NotificationActions notifications;
+    snip::NotificationOptions options;
+    options.event = "screenshotSaved";
+    options.replace = true;
+    notifications.showSaved("Old", {}, 5000, "/old.png", {}, true, {}, options);
+    notifications.showSaved("Queued", {}, 5000, "/queued.png", {}, true, {}, options);
+    QTRY_COMPARE(server.pendingReplies.size(), 1);
+    notifications.dismissAll();
+    notifications.dismissAll();
+    server.releaseReplies();
+    QTRY_VERIFY(server.closed.contains(1));
+    QTest::qWait(30);
+    QCOMPARE(server.ids.size(), 1); // The queued replacement was discarded, not replayed.
+    QSignalSpy files(&notifications, &snip::NotificationActions::fileOpenRequested);
+    emit server.ActionInvoked(1, "open");
+    QTest::qWait(30);
+    QCOMPARE(files.size(), 0);
+    notifications.showSaved("New result", {}, 5000, "/new.png", {}, true, {}, options);
+    QTRY_COMPARE(server.ids.size(), 2);
+    QCOMPARE(server.replacements.last(), 0u);
+    QTest::qWait(30);
+    emit server.ActionInvoked(2, "open");
+    QTRY_COMPARE(files.size(), 1);
+    QCOMPARE(files[0][0].toString(), "/new.png");
+  }
   void controllerAppliesEventAndContentPolicies() {
     class Pixels : public snip::CaptureBackend {
     public:

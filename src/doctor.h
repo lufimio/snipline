@@ -1,4 +1,5 @@
 #pragma once
+
 namespace snip {
-int doctor();
+int doctor(bool json = false);
 }

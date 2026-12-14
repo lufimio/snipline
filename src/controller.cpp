@@ -751,6 +751,9 @@ QString Controller::CaptureWithMode(const QString &mode, bool live) {
     return QStringLiteral("Capture requires the Qt Wayland platform. Set "
                           "QT_QPA_PLATFORM=wayland.");
   }
+  if (!m_request || !m_request->noUi || !m_requestSelectionComplete) {
+    dismissNotifications();
+  }
   if (startupTimingEnabled()) {
     m_selectionTimer.start();
   }
@@ -806,6 +809,13 @@ QString Controller::CaptureWithMode(const QString &mode, bool live) {
     m_capture->start();
   }
   return {};
+}
+
+void Controller::dismissNotifications() {
+  m_recognitionNotifications.dismissAll();
+  m_savedNotifications.dismissAll();
+  // Cached QML must not replay a previously reported upload failure on beginSession().
+  m_upload->dismissError();
 }
 
 void Controller::prepareOverlayEngine() {
@@ -1011,6 +1021,7 @@ void Controller::showFrames(QVector<Frame> frames) {
       m_views.push_back(std::move(view));
     }
   }
+  dismissNotifications();
   for (const auto &view : m_views) {
     view->setPersistentSceneGraph(true);
     QMetaObject::invokeMethod(view->rootObject(), "beginSession");
@@ -2638,6 +2649,9 @@ QString Controller::showRecordingControls() {
              state != RecordingSession::State::Countdown) {
     return "Recording is changing state; try again shortly.";
   }
+  if (!m_views.empty()) {
+    dismissNotifications();
+  }
   emit changed();
   for (const auto &view : m_views) {
     view->show();
@@ -2649,6 +2663,43 @@ QString Controller::showRecordingControls() {
 QString Controller::Recent() const {
   return QString::fromUtf8(
       QJsonDocument(m_sessionLocked ? QJsonArray{} : m_recent).toJson(QJsonDocument::Compact));
+}
+
+QString Controller::RecentAction(const QString &action, int index, const QString &destination) {
+  if (action != "upload" && action != "qr" && action != "ocr" && action != "lens") {
+    return "Recent-file actions are upload, qr, ocr and lens.";
+  }
+  if (m_sessionLocked) {
+    return "Cannot use recent files while the session is locked.";
+  }
+  if (index < 1 || index > 32) {
+    return "Recent index must be between 1 and 32 (1 is newest).";
+  }
+  if (index > m_recent.size()) {
+    return QString("No recent file at position %1 (%2 available).").arg(index).arg(m_recent.size());
+  }
+  if ((action == "qr" || action == "ocr") && !destination.isEmpty()) {
+    return "Upload destinations are not applicable to QR/OCR.";
+  }
+  // Resolve and dispatch on the resident's thread. Do not filter the list or
+  // fall back to a different file if this exact numbered entry cannot be used.
+  const auto entry = m_recent[index - 1].toObject();
+  const auto path = entry["path"].toString();
+  const QFileInfo file(path);
+  if (path.isEmpty() || !file.isFile() || !file.isReadable() || file.size() <= 0) {
+    return "The selected recent file is missing, unreadable or empty.";
+  }
+  if (action != "upload" && entry["kind"].toString() != "image") {
+    return "The selected recent file is a video; QR/OCR/Lens require an image. No other file was "
+           "selected.";
+  }
+  if (action == "upload") {
+    return Upload(path, destination);
+  }
+  if (action == "lens") {
+    return destination.isEmpty() ? Lens({}, path, -1) : beginUpload(path, destination, true);
+  }
+  return RecognizeWithMode(action, {}, path, -1);
 }
 
 void Controller::ClearRecent() {

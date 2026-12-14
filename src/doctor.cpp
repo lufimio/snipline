@@ -1,5 +1,6 @@
 #include "doctor.h"
 #include "core/outputs.h"
+#include "core/commandoutput.h"
 
 #include <QDBusConnection>
 #include <QDBusConnectionInterface>
@@ -100,7 +101,7 @@ bool hasElement(const QString &name) {
 
 } // namespace
 
-int doctor() {
+int doctor(bool json) {
   const auto compositor = currentCompositor();
   QJsonObject dependencies;
   for (const auto *program : {"grim", "hyprctl", "niri", "gst-inspect-1.0",
@@ -191,7 +192,9 @@ int doctor() {
                                   {"pausedApplicationAudio", "clocked silence; no replacement audio device"}}},
       {"note", "Protocol advertisement and installed encoders are not "
                "end-to-end validation. No pixels or streams were requested."}};
-  QTextStream(stdout) << QJsonDocument(report).toJson(QJsonDocument::Indented);
+  const QJsonDocument document(report);
+  QTextStream(stdout) << (json ? QString::fromUtf8(document.toJson(QJsonDocument::Indented))
+                              : formatCommandOutput("doctor", document, terminalColorsEnabled()));
   return 0;
 }
 

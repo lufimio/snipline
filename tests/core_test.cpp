@@ -4,12 +4,14 @@
 #include "core/selection.h"
 #include "core/theme.h"
 #include "core/actionrequest.h"
+#include "core/commandoutput.h"
 
 #include <QDir>
 #include <QFile>
 #include <QImageReader>
 #include <QTemporaryDir>
 #include <QJsonDocument>
+#include <QJsonArray>
 #include <QtTest>
 #include <limits>
 
@@ -18,6 +20,41 @@ using namespace snip;
 class CoreTest : public QObject {
     Q_OBJECT
 private slots:
+    void readableReportsAreCompleteAndEscapeTerminalControls()
+    {
+        const QJsonDocument status(QJsonObject{{"recording", true}, {"state", "Recording"},
+            {"elapsedMs", 3723456}, {"error", "bad\033[2Jmessage"},
+            {"upload", QJsonObject{{"busy", false}, {"url", "https://example.com"}}}});
+        const auto plain = formatCommandOutput("status", status, false);
+        QVERIFY(plain.contains("Recording status"));
+        QVERIFY(plain.contains("01:02:03.456"));
+        QVERIFY(plain.contains("bad\\u001b[2Jmessage"));
+        QVERIFY(plain.contains("https://example.com"));
+        QVERIFY(!plain.contains('\033'));
+        const auto colored = formatCommandOutput("status", status, true);
+        QVERIFY(colored.contains("\033["));
+        QVERIFY(!colored.contains("bad\033[2Jmessage"));
+        const QJsonDocument recent(QJsonArray{QJsonObject{{"kind", "image"},
+            {"path", "/tmp/\033[31mname\nfile.png"}, {"savedAt", "2026-12-13T10:00:00.000Z"}},
+            QJsonObject{{"kind", "video"}, {"path", "/tmp/clip.webm"}, {"savedAt", "invalid"}}});
+        const auto captures = formatCommandOutput("recent", recent, false);
+        QVERIFY(captures.contains("Recent captures (2)"));
+        QVERIFY(captures.contains("Screenshot"));
+        QVERIFY(captures.contains("Recording"));
+        QVERIFY(captures.contains("\\u001b[31mname\\nfile.png"));
+        QVERIFY(!captures.contains('\033'));
+        QVERIFY(formatCommandOutput("recent", QJsonDocument(QJsonArray{}), false)
+            .contains("No recent captures"));
+        const QJsonDocument doctor(QJsonObject{{"version", "test"}, {"compositor", "fixture"},
+            {"dependencies", QJsonObject{{"grim", true}, {"optional-tool", false}}},
+            {"gstreamerElements", QJsonObject{{"x264enc", true}}},
+            {"note", "Advertisement is not validation."}});
+        const auto diagnostics = formatCommandOutput("doctor", doctor, false);
+        for (const auto &part : {"Snipline doctor", "Compositor", "fixture", "Dependencies",
+             "grim", "optional-tool", "GStreamer elements", "x264enc",
+             "yes", "no", "Advertisement is not validation."})
+            QVERIFY2(diagnostics.contains(part), part);
+    }
     void actionRequestsAreValidatedWithoutSideEffects()
     {
         Config defaults;

@@ -21,6 +21,21 @@ notification/tray host with each result.
 
 ## Preparation
 
+- [ ] Save several screenshots/recordings and compare `recent` numbering with
+      `upload/qr/ocr/lens --recent N`. Test missing files, a video selected for
+      recognition/Lens, empty/forgotten history and session lock. No action may
+      silently pick another entry. Use synthetic files and a local fixture for
+      upload testing; Lens must open only after its explicit upload succeeds.
+
+- [ ] Check `recent`, `doctor`, and `record status` in a terminal: readable
+      sections and colors by default; `-j`/`--json` must output valid unstyled
+      JSON. Redirected output and `NO_COLOR` must not contain ANSI styling.
+
+- [ ] Open a selector or reopen recording controls while Snipline notices are
+      visible: notices should be dismissed, uploads should continue, and old
+      notices/upload-error toasts must not reappear on the next UI opening.
+      Hidden warmup and fully specified no-UI requests must not dismiss notices.
+
 - [ ] Test notification event enablement, per-type button lists, timeouts,
       urgency and replacement with the target notification server. Some servers
       may ignore hints; record the server/version.

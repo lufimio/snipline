@@ -44,6 +44,7 @@ public:
   bool start(const QString &filename, const QString &destination, bool lens = false,
              int timeoutMs = 180000);
   Q_INVOKABLE void cancel();
+  void dismissError();
 signals:
   void changed();
   void completed(const QUrl &url, const QString &filename, const QString &destination, bool lens);

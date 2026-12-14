@@ -6,11 +6,94 @@
 #include <QFile>
 #include <QDir>
 #include <QProcessEnvironment>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QtTest>
 
 class InstanceTest : public QObject {
     Q_OBJECT
 private slots:
+    void reportsDefaultToReadableOutputAndKeepJsonBehindAFlag()
+    {
+        const auto binary = qEnvironmentVariable("SNIPLINE_BINARY");
+        QTemporaryDir fixtures;
+        for (const auto &program : {"grim", "gst-inspect-1.0"}) {
+            QFile executable(fixtures.filePath(program));
+            QVERIFY(executable.open(QIODevice::WriteOnly));
+            executable.write(QByteArray(program) == "grim"
+                ? "#!/bin/sh\nprintf '%s\\n' '-T <identifier>'\n" : "#!/bin/sh\nexit 0\n");
+            executable.close();
+            QVERIFY(executable.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+        }
+        auto environment = QProcessEnvironment::systemEnvironment();
+        environment.insert("QT_QPA_PLATFORM", "nonexistent-snipline-test-platform");
+        environment.insert("WAYLAND_DISPLAY", "snipline-test-unavailable");
+        environment.insert("PATH", fixtures.path());
+        environment.insert("NO_COLOR", "1");
+        environment.insert("XDG_CURRENT_DESKTOP", "snipline-test");
+        auto run = [&](const QStringList &arguments, QByteArray &output, int expected = 0, QByteArray *error = nullptr) {
+            QProcess process;
+            process.setProcessEnvironment(environment);
+            process.start(binary, arguments);
+            if (!process.waitForFinished(10000)) return false;
+            output = process.readAllStandardOutput();
+            if (error) *error = process.readAllStandardError();
+            return process.exitStatus() == QProcess::NormalExit && process.exitCode() == expected;
+        };
+        QByteArray output;
+        QVERIFY(run({"recent"}, output));
+        QVERIFY(output.contains("No recent captures"));
+        QVERIFY(!output.contains('\033'));
+        QVERIFY(run({"recent", "-j"}, output));
+        QCOMPARE(output.trimmed(), QByteArray("[]"));
+        QVERIFY(run({"recent", "--json"}, output));
+        QCOMPARE(output.trimmed(), QByteArray("[]"));
+        QVERIFY(run({"record", "status"}, output));
+        QVERIFY(output.contains("Recording status"));
+        QVERIFY(output.contains("Idle"));
+        QVERIFY(!output.contains('\033'));
+        for (const auto &flag : {"-j", "--json"}) {
+            QVERIFY(run({"record", "status", flag}, output));
+            const auto status = QJsonDocument::fromJson(output);
+            QVERIFY(status.isObject());
+            QCOMPARE(status.object()["state"].toString(), QString("Idle"));
+            QVERIFY(!status.object()["recording"].toBool());
+            QVERIFY(!output.contains('\033'));
+        }
+        QVERIFY(run({"doctor"}, output));
+        QVERIFY(output.contains("Snipline doctor"));
+        QVERIFY(output.contains("Dependencies"));
+        QVERIFY(output.contains("GStreamer elements"));
+        QVERIFY(output.contains("No pixels or streams were requested"));
+        QVERIFY(!output.contains('\033'));
+        for (const auto &flag : {"-j", "--json"}) {
+            QVERIFY(run({"doctor", flag}, output));
+            const auto doctor = QJsonDocument::fromJson(output);
+            QVERIFY(doctor.isObject());
+            QVERIFY(doctor.object()["dependencies"].toObject()["grim"].toBool());
+            QVERIFY(doctor.object().contains("implemented"));
+            QVERIFY(!output.contains('\033'));
+        }
+        QVERIFY(run({"capture", "-j"}, output, 1));
+        QVERIFY(run({"record", "stop", "--json"}, output, 1));
+        QByteArray error;
+        for (const auto &command : {"upload", "qr", "ocr", "lens"}) {
+            QVERIFY(run({command, "--recent", "1"}, output, 1, &error));
+            QVERIFY(error.contains("No running Snipline instance"));
+            QVERIFY(!error.contains("platform plugin"));
+        }
+        for (const auto &arguments : QList<QStringList>{
+            {"upload", "--recent", "0"}, {"qr", "--recent", "-1"},
+            {"ocr", "--recent", "33"}, {"lens", "--recent", "abc"},
+            {"qr", "--recent", "1", "--recent", "2"},
+            {"qr", "--recent", "1", "--file", "image.png"},
+            {"qr", "window", "--recent", "1"}, {"qr", "--recent", "1", "--live"},
+            {"ocr", "--recent", "1", "--region", "0,0,20,20"},
+            {"lens", "--recent", "1", "--frozen"}, {"capture", "--recent", "1"}}) {
+            QVERIFY(run(arguments, output, 1, &error));
+            QVERIFY(!error.contains("No running Snipline instance")); // Validate before contacting a daemon.
+        }
+    }
     void helpUsesSubcommandsWithoutAGraphicalSession()
     {
         const auto binary = qEnvironmentVariable("SNIPLINE_BINARY");
@@ -48,9 +131,10 @@ private slots:
             if (arguments == QStringList{"help", "record"}) QVERIFY(output.contains("Subcommands:"));
              if (arguments.contains("pause") || arguments.contains("resume"))
                  QVERIFY(output.contains("same toggle"));
-             if (arguments == QStringList{"qr", "--help"} || arguments == QStringList{"ocr", "--help"}) {
+              if (arguments == QStringList{"qr", "--help"} || arguments == QStringList{"ocr", "--help"}) {
                  QVERIFY(output.contains("[target]"));
-                 QVERIFY(output.contains("--file"));
+                  QVERIFY(output.contains("--file"));
+                  QVERIFY(output.contains("--recent"));
                  QVERIFY(output.contains("--live"));
                  QVERIFY(output.contains("--frozen"));
                  QVERIFY(!output.contains("default frozen"));
@@ -114,7 +198,7 @@ private slots:
         QVERIFY(clientConfig.open(QIODevice::WriteOnly));
         clientConfig.write("deliberately invalid client configuration");
         clientConfig.close();
-        auto run = [&binary](QStringList arguments, QString *error = nullptr) {
+        auto run = [&binary](QStringList arguments, QString *error = nullptr, QByteArray *output = nullptr) {
             QProcess client;
             auto environment = QProcessEnvironment::systemEnvironment();
             environment.insert("QT_QPA_PLATFORM", "nonexistent-snipline-relay-platform");
@@ -123,6 +207,7 @@ private slots:
             client.start(binary, arguments);
             if (!client.waitForFinished(5000)) return -1;
             if (error) *error = QString::fromUtf8(client.readAllStandardError());
+            if (output) *output = client.readAllStandardOutput();
             return client.exitCode();
         };
         QCOMPARE(run({"daemon"}), 0);
@@ -135,6 +220,22 @@ private slots:
         QCOMPARE(run({"cancel"}), 0);
         QCOMPARE(run({"record", "status"}), 0);
         QCOMPARE(run({"recent"}), 0);
+        QByteArray report;
+        QCOMPARE(run({"recent"}, nullptr, &report), 0);
+        QVERIFY(report.contains("Recent captures"));
+        QCOMPARE(run({"recent", "-j"}, nullptr, &report), 0);
+        QVERIFY(QJsonDocument::fromJson(report).isArray());
+        QCOMPARE(run({"record", "status"}, nullptr, &report), 0);
+        QVERIFY(report.contains("Recording status"));
+        QCOMPARE(run({"record", "status", "--json"}, nullptr, &report), 0);
+        QVERIFY(QJsonDocument::fromJson(report).isObject());
+        QString recentError;
+        for (const auto &command : {"upload", "qr", "ocr", "lens"}) {
+            QCOMPARE(run({command, "--recent", "1"}, &recentError), 1);
+            QVERIFY(recentError.contains("0 available"));
+            QVERIFY(!recentError.contains("invalid client configuration"));
+            QVERIFY(!recentError.contains("platform plugin"));
+        }
         QCOMPARE(run({"forget"}), 0);
         QCOMPARE(run({"daemon", "--tray"}), 1); // Cannot change an existing instance's mode.
         QString error;
